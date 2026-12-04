@@ -25,6 +25,8 @@ use sha2::{Digest, Sha256};
 use solana_client::nonblocking::rpc_client::RpcClient;
 use solana_sdk::commitment_config::CommitmentConfig;
 use solana_sdk::pubkey::Pubkey;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use crate::types::{BridgeEventData, SvmProgramKind};
 
@@ -155,6 +157,86 @@ pub async fn verify_staked_against_chain(
         .with_context(|| format!("StakeRecord {pda}（nonce={}）不存在", ev.nonce))?;
     check_stake_record(kind, program_id, &account.owner, &account.data, ev)
         .with_context(|| format!("StakeRecord {pda}（nonce={}）与事件不符", ev.nonce))
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// 投票前复核（#1133 第四道闸）
+// ═══════════════════════════════════════════════════════════════════════
+//
+// 提取阶段的佐证只覆盖"新二进制提取出来的事件"。两种情况它管不到：
+// 1. 升级那一刻磁盘上已有的 pending 事件文件 —— 它们是旧解析器（不看日志
+//    归属）落的盘，新二进制若直接照投，等于替旧漏洞把票投完；
+// 2. 提取与投票之间隔着重试 / 排队，期间运营方可能已对这笔 stake 发起退款
+//    （`refund_initiated_at != 0`），此时再去目标链解锁就是双花。
+//
+// 所以在**每次首次广播 confirm_event 之前**，按事件自报的 source_chain_id
+// 再读一次 finalized 的 `StakeRecord`。读不到 / 不符 / 来源链不认识 → 不投票，
+// 事件文件保留，告警 `BRIDGE_VOTE_BLOCKED_SOURCE_UNPROVEN`，由人核查。
+
+/// 一条 SVM 源链的佐证入口。故意不实现 `Debug`：`rpc_url` 可能带凭证。
+#[derive(Clone)]
+pub struct SvmSourceEntry {
+    pub rpc_url: String,
+    pub program_id: Pubkey,
+    pub kind: SvmProgramKind,
+}
+
+/// 本 relayer 认识的全部源链：SVM 源必须过 `StakeRecord` 佐证，
+/// EVM 源由 `eth_getLogs` 的合约地址过滤保证归属，无需佐证。
+#[derive(Clone, Default)]
+pub struct SourceGate {
+    pub svm: HashMap<u64, SvmSourceEntry>,
+    pub evm: HashSet<u64>,
+}
+
+impl SourceGate {
+    /// 纯函数：这条事件投票前需要找谁佐证。
+    ///
+    /// - `Ok(Some(entry))`：SVM 源，须读 `entry` 上的 `StakeRecord`；
+    /// - `Ok(None)`：EVM 源，无需佐证；
+    /// - `Err`：来源链不认识，或自报的 `source_contract` 不是该链的桥程序 —— 不投票。
+    pub fn classify(&self, ev: &BridgeEventData) -> Result<Option<&SvmSourceEntry>> {
+        if let Some(entry) = self.svm.get(&ev.source_chain_id) {
+            if ev.source_contract != entry.program_id.to_bytes() {
+                bail!(
+                    "事件 source_contract {} ≠ 源链 {} 的桥程序 {}",
+                    Pubkey::new_from_array(ev.source_contract),
+                    ev.source_chain_id,
+                    entry.program_id
+                );
+            }
+            return Ok(Some(entry));
+        }
+        if self.evm.contains(&ev.source_chain_id) {
+            return Ok(None);
+        }
+        bail!(
+            "事件 source_chain_id {} 不在本 relayer 的已知链内",
+            ev.source_chain_id
+        )
+    }
+}
+
+static SOURCE_GATE: OnceLock<SourceGate> = OnceLock::new();
+
+/// 启动时安装一次（endpoints 构造完之后、任何 submitter 启动之前）。
+pub fn install_source_gate(gate: SourceGate) -> Result<()> {
+    if SOURCE_GATE.set(gate).is_err() {
+        bail!("SourceGate 已安装过，拒绝重复安装");
+    }
+    Ok(())
+}
+
+/// 首次广播 confirm_event 之前调用。未安装闸 → Err（fail closed）。
+pub async fn verify_source_before_vote(ev: &BridgeEventData) -> Result<()> {
+    let gate = SOURCE_GATE
+        .get()
+        .context("SourceGate 未安装，无法在投票前佐证来源")?;
+    let Some(entry) = gate.classify(ev)? else {
+        return Ok(());
+    };
+    let rpc = RpcClient::new_with_commitment(entry.rpc_url.clone(), CommitmentConfig::finalized());
+    verify_staked_against_chain(&rpc, entry.kind, &entry.program_id, ev).await
 }
 
 #[cfg(test)]
@@ -294,5 +376,61 @@ mod tests {
         );
         d[0] ^= 0xFF;
         assert!(check_stake_record(SvmProgramKind::Hub, &program(), &program(), &d, &ev).is_err());
+    }
+
+    // ── 投票前复核：来源分类 ────────────────────────────────────────────
+
+    fn gate() -> SourceGate {
+        let mut g = SourceGate::default();
+        g.svm.insert(
+            91026,
+            SvmSourceEntry {
+                rpc_url: "http://127.0.0.1:1".to_string(),
+                program_id: program(),
+                kind: SvmProgramKind::Hub,
+            },
+        );
+        g.evm.insert(11155111);
+        g
+    }
+
+    #[test]
+    fn svm_source_event_requires_stake_record_proof() {
+        let g = gate();
+        let entry = g.classify(&event()).unwrap().expect("SVM 源必须佐证");
+        assert_eq!(entry.program_id, program());
+        assert_eq!(entry.kind, SvmProgramKind::Hub);
+    }
+
+    #[test]
+    fn evm_source_event_needs_no_stake_record() {
+        let mut ev = event();
+        ev.source_chain_id = 11155111;
+        ev.source_contract = [0x05; 32];
+        assert!(gate().classify(&ev).unwrap().is_none());
+    }
+
+    /// 旧解析器落盘的伪造事件：自报 SVM 源链，但 source_contract 不是该链的桥程序。
+    #[test]
+    fn svm_source_with_foreign_contract_is_never_voted() {
+        let mut ev = event();
+        ev.source_contract = [0x77; 32];
+        assert!(gate().classify(&ev).is_err());
+    }
+
+    #[test]
+    fn unknown_source_chain_is_never_voted() {
+        let mut ev = event();
+        ev.source_chain_id = 424242;
+        assert!(gate().classify(&ev).is_err());
+    }
+
+    /// 闸没装（或被绕过初始化）时必须拒绝，而不是放行。
+    #[tokio::test]
+    async fn vote_gate_fails_closed_for_unproven_svm_source() {
+        // 进程内其它测试可能已安装闸；两种情况下这条事件都不可能通过：
+        // 未安装 → Err；已安装 → 127.0.0.1:1 上读不到 StakeRecord → Err。
+        let _ = install_source_gate(gate());
+        assert!(verify_source_before_vote(&event()).await.is_err());
     }
 }

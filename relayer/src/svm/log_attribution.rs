@@ -309,4 +309,72 @@ mod tests {
         let got = attribute_program_data(&logs, &b).unwrap();
         assert_eq!(got.own, vec!["REAL"]);
     }
+
+    /// 桥合约帧还开着时，被它 CPI 调用的程序（depth 2）打的 data 行归被调程序，
+    /// 不归桥合约 —— 归属看栈顶，不看"外层是谁"。
+    #[test]
+    fn data_emitted_by_callee_inside_bridge_frame_is_foreign() {
+        let (b, a) = (bridge(), attacker());
+        let logs = vec![
+            l(format!("Program {b} invoke [1]")),
+            l(format!("Program {a} invoke [2]")),
+            l("Program data: FORGED"),
+            l(format!("Program {a} success")),
+            l(format!("Program {b} success")),
+        ];
+        let got = attribute_program_data(&logs, &b).unwrap();
+        assert!(got.own.is_empty());
+        assert_eq!(got.foreign, vec![(a, "FORGED")]);
+    }
+
+    /// 三层嵌套：攻击者 → 桥合约 → token。桥合约在 depth 2 emit 的是真事件，
+    /// 攻击者在 depth 1 收尾时补的一行是伪造。
+    #[test]
+    fn three_level_nesting_keeps_attribution_per_frame() {
+        let (b, a, t) = (bridge(), attacker(), token());
+        let logs = vec![
+            l(format!("Program {a} invoke [1]")),
+            l(format!("Program {b} invoke [2]")),
+            l(format!("Program {t} invoke [3]")),
+            l(format!("Program {t} consumed 6200 of 180000 compute units")),
+            l(format!("Program {t} success")),
+            l("Program data: REAL"),
+            l(format!("Program return: {b} AQ==")),
+            l(format!("Program {b} success")),
+            l("Program data: FORGED"),
+            l(format!("Program {a} success")),
+        ];
+        let got = attribute_program_data(&logs, &b).unwrap();
+        assert_eq!(got.own, vec!["REAL"]);
+        assert_eq!(got.foreign, vec![(a, "FORGED")]);
+    }
+
+    /// 截断发生在任何 data 行之前：仍然不能当作"这笔交易没有事件"。
+    #[test]
+    fn truncation_before_any_data_still_fails_closed() {
+        let a = attacker();
+        let logs = vec![
+            l(format!("Program {a} invoke [1]")),
+            l("Program log: padding padding padding"),
+            l("Log truncated"),
+        ];
+        assert_eq!(
+            attribute_program_data(&logs, &bridge()),
+            Err(LogAttributionError::Truncated)
+        );
+    }
+
+    /// 程序用 msg! 打出 "Log truncated" 字样：带 `Program log: ` 前缀，不是运行时的截断行，
+    /// 不能让攻击者借此把别人的真实 stake 打进 DLQ。
+    #[test]
+    fn msg_saying_log_truncated_is_not_truncation() {
+        let b = bridge();
+        let logs = vec![
+            l(format!("Program {b} invoke [1]")),
+            l("Program log: Log truncated"),
+            l("Program data: REAL"),
+            l(format!("Program {b} success")),
+        ];
+        assert_eq!(attribute_program_data(&logs, &b).unwrap().own, vec!["REAL"]);
+    }
 }

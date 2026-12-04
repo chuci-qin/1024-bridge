@@ -298,6 +298,46 @@ async fn main() -> Result<()> {
         "全部端点已就绪"
     );
 
+    // #1133：投票前复核表。SVM 源链的事件在首次广播 confirm_event 之前必须再过一次
+    // 链上 StakeRecord 佐证（覆盖升级前旧解析器落盘的事件、以及提取后才发起的退款）。
+    // SVM 链缺 program_kind 就无法佐证 —— 直接拒绝启动，不带病投票。
+    let mut source_gate = svm::stake_proof::SourceGate::default();
+    for ep in &endpoints {
+        match ep.kind {
+            ChainKind::Evm => {
+                source_gate.evm.insert(ep.chain_id);
+            }
+            ChainKind::Svm => {
+                let Some(kind) = ep
+                    .svm
+                    .as_ref()
+                    .map(|c| c.program_kind)
+                    .or_else(|| chain_registry::svm_program_kind(ep.chain_id))
+                else {
+                    bail!(
+                        "SVM 链 {} 缺少 program_kind，无法在投票前佐证 Staked；\
+                         请先在 chain_registry.rs 注册",
+                        ep.chain_id
+                    );
+                };
+                source_gate.svm.insert(
+                    ep.chain_id,
+                    svm::stake_proof::SvmSourceEntry {
+                        rpc_url: ep.rpc_url.clone(),
+                        program_id: Pubkey::new_from_array(ep.contract),
+                        kind,
+                    },
+                );
+            }
+        }
+    }
+    info!(
+        svm_sources = ?source_gate.svm.keys().collect::<Vec<_>>(),
+        evm_sources = ?source_gate.evm.iter().collect::<Vec<_>>(),
+        "#1133 log attribution + stake proof 已启用：SVM 源事件提取时与投票前均须 StakeRecord 佐证"
+    );
+    svm::stake_proof::install_source_gate(source_gate)?;
+
     // 启动期对每条链做一次 relayer 白名单核查 —— 已注册 INFO 一行；
     // 没注册才 WARN 并指明 chain_id，避免每次启动都无差别 warn。
     verify_relayer_whitelist(&endpoints, &svm_pubkey, keys.evm_wallet.address()).await;
@@ -1174,6 +1214,17 @@ async fn process_svm_entry(
                 return;
             }
         }
+        // #1133：投票前再佐证一次来源（旧二进制落盘的事件 / 提取后发起的退款）。
+        if let Err(e) = svm::stake_proof::verify_source_before_vote(&event).await {
+            error!(
+                alert = "BRIDGE_VOTE_BLOCKED_SOURCE_UNPROVEN",
+                chain_id,
+                source_chain_id,
+                nonce,
+                "事件来源未通过链上佐证，本轮不投票（文件保留，需人工核查）: {e:#}"
+            );
+            return;
+        }
         // 广播（不等 finalized）
         match svm::submitter::broadcast_confirm_event(
             rpc, program_id, program_kind, keypair, usdc_mint, token_program, &event,
@@ -1395,6 +1446,17 @@ async fn process_evm_entry(
                 warn!(chain_id, source_chain_id, nonce, "查询 EVM nonce 状态失败: {e:#}");
                 return;
             }
+        }
+        // #1133：投票前再佐证一次来源（旧二进制落盘的事件 / 提取后发起的退款）。
+        if let Err(e) = svm::stake_proof::verify_source_before_vote(&event).await {
+            error!(
+                alert = "BRIDGE_VOTE_BLOCKED_SOURCE_UNPROVEN",
+                chain_id,
+                source_chain_id,
+                nonce,
+                "事件来源未通过链上佐证，本轮不投票（文件保留，需人工核查）: {e:#}"
+            );
+            return;
         }
         // 广播 EIP-1559 tx（不等回执）
         match evm::submitter::broadcast_confirm_event(client, contract, chain_id, &event).await {
