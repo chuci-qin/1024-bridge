@@ -27,10 +27,20 @@ RUN mkdir src && echo "fn main() {}" > src/main.rs \
         target/release/relayer \
         target/release/deps/relayer-* \
         target/release/deps/bridge1024_relayer-* \
-        target/release/.fingerprint/bridge1024-relayer-*
+        target/release/.fingerprint/bridge1024-relayer-* \
+    && (cargo clean --release -p bridge1024-relayer 2>/dev/null || true)
 
 COPY src/ src/
-RUN cargo build --release --bin relayer
+# 2026-12-04 (docs1024#1133): the hand-written rm above still let the stub ship
+# (image sha-2b843ac: `relayer` exited 0 with no output, container restart loop).
+# Belt and braces: `cargo clean -p` above, fresh mtimes here, and a hard check
+# that the binary we are about to ship is the real one — a hello-world stub is
+# a few hundred KB, the relayer is tens of MB. A stub must fail the build.
+RUN find src -name '*.rs' -exec touch {} + \
+    && cargo build --release --bin relayer \
+    && size=$(stat -c%s target/release/relayer) \
+    && echo "relayer binary size: ${size} bytes" \
+    && test "${size}" -gt 5000000
 
 # ── Stage 2: Runtime ────────────────────────────────────────────────────────
 FROM debian:bookworm-slim
