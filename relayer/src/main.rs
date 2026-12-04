@@ -135,6 +135,54 @@ const STALE_PENDING_SVM_TX_SECS: u64 = 60;
 ///
 /// 多 relayer 实例共部署时错峰调用 RPC、错峰投票，避免同一时刻撞合约
 /// 阈值票（让某条 tx 上链时其它 relayer 的 tx revert 浪费 gas）。
+/// EVM relayer 自身 gas 余额的告警下限(wei),env `RELAYER_EVM_MIN_BALANCE_WEI` 可覆盖。
+///
+/// 2026-08-22 stablenet 的三个 Sepolia relayer 同时把 gas 用到 ~0.0003 ETH,此后
+/// `confirmEvent` 一笔都发不出去,1024→Sepolia 出金全部卡在 hub 的 'staked'
+/// (docs1024#1125:210 笔、30+ 天)—— 而 relayer 进程在整个期间没有任何告警。
+/// 默认 0.01 ETH ≈ 数十笔 confirmEvent 的余量,足够值班在耗尽前补充。
+const DEFAULT_EVM_MIN_BALANCE_WEI: u128 = 10_000_000_000_000_000;
+/// 同一条链的余额告警最短间隔。
+const GAS_ALERT_EVERY: Duration = Duration::from_secs(300);
+
+fn evm_min_balance_wei() -> u128 {
+    std::env::var("RELAYER_EVM_MIN_BALANCE_WEI")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_EVM_MIN_BALANCE_WEI)
+}
+
+/// 有待确认事件时检查本 relayer 的 gas 余额;低于下限打结构化告警
+/// (`kind="relayer_gas_low"`,节流)。只告警不跳过:余额不足时发送本身会失败并重试,
+/// 事件文件保留在磁盘,补充 gas 后自动续上。
+async fn check_evm_gas_balance(
+    provider: &Provider<Http>,
+    relayer: Address,
+    chain_id: u64,
+    pending: usize,
+    last_alert: &mut Option<std::time::Instant>,
+) {
+    let min = evm_min_balance_wei();
+    match provider.get_balance(relayer, None).await {
+        Ok(bal) if bal.as_u128() < min => {
+            if last_alert.map_or(true, |t| t.elapsed() >= GAS_ALERT_EVERY) {
+                *last_alert = Some(std::time::Instant::now());
+                error!(
+                    kind = "relayer_gas_low",
+                    chain_id,
+                    relayer = ?relayer,
+                    balance_wei = %bal,
+                    min_wei = %min,
+                    pending_events = pending,
+                    "EVM relayer gas balance below minimum — confirmEvent will fail and cross-chain transfers to this chain will stall; top up this address"
+                );
+            }
+        }
+        Ok(_) => *last_alert = None,
+        Err(e) => warn!(chain_id, "查询 relayer gas 余额失败: {e:#}"),
+    }
+}
+
 fn jittered_submit_interval() -> Duration {
     let ms = rand::thread_rng().gen_range(SUBMIT_INTERVAL_MIN_MS..=SUBMIT_INTERVAL_MAX_MS);
     Duration::from_millis(ms)
@@ -249,6 +297,46 @@ async fn main() -> Result<()> {
         ids = ?endpoints.iter().map(|e| e.chain_id).collect::<Vec<_>>(),
         "全部端点已就绪"
     );
+
+    // #1133：投票前复核表。SVM 源链的事件在首次广播 confirm_event 之前必须再过一次
+    // 链上 StakeRecord 佐证（覆盖升级前旧解析器落盘的事件、以及提取后才发起的退款）。
+    // SVM 链缺 program_kind 就无法佐证 —— 直接拒绝启动，不带病投票。
+    let mut source_gate = svm::stake_proof::SourceGate::default();
+    for ep in &endpoints {
+        match ep.kind {
+            ChainKind::Evm => {
+                source_gate.evm.insert(ep.chain_id);
+            }
+            ChainKind::Svm => {
+                let Some(kind) = ep
+                    .svm
+                    .as_ref()
+                    .map(|c| c.program_kind)
+                    .or_else(|| chain_registry::svm_program_kind(ep.chain_id))
+                else {
+                    bail!(
+                        "SVM 链 {} 缺少 program_kind，无法在投票前佐证 Staked；\
+                         请先在 chain_registry.rs 注册",
+                        ep.chain_id
+                    );
+                };
+                source_gate.svm.insert(
+                    ep.chain_id,
+                    svm::stake_proof::SvmSourceEntry {
+                        rpc_url: ep.rpc_url.clone(),
+                        program_id: Pubkey::new_from_array(ep.contract),
+                        kind,
+                    },
+                );
+            }
+        }
+    }
+    info!(
+        svm_sources = ?source_gate.svm.keys().collect::<Vec<_>>(),
+        evm_sources = ?source_gate.evm.iter().collect::<Vec<_>>(),
+        "#1133 log attribution + stake proof 已启用：SVM 源事件提取时与投票前均须 StakeRecord 佐证"
+    );
+    svm::stake_proof::install_source_gate(source_gate)?;
 
     // 启动期对每条链做一次 relayer 白名单核查 —— 已注册 INFO 一行；
     // 没注册才 WARN 并指明 chain_id，避免每次启动都无差别 warn。
@@ -633,11 +721,31 @@ async fn run_svm_event_extractor(
         return;
     }
 
+    // #1133：事件只认本链桥程序自己打出的日志，并按程序形态读 StakeRecord 佐证。
+    // 形态缺失就无法佐证 —— 宁可整条链停提取（sig 留在磁盘队列里不丢），也不裸奔。
+    let Some(program_kind) = ep
+        .svm
+        .as_ref()
+        .map(|c| c.program_kind)
+        .or_else(|| chain_registry::svm_program_kind(ep.chain_id))
+    else {
+        error!(chain_id = ep.chain_id, "SVM 链缺少 program_kind，无法佐证 Staked，触发全局 shutdown");
+        let _ = shutdown_tx.send(true);
+        return;
+    };
+    let source = svm::poller::SvmSource {
+        program_id: Pubkey::new_from_array(ep.contract),
+        chain_id: ep.chain_id,
+        kind: program_kind,
+    };
+
     let mut states: HashMap<Signature, svm::sig_queue::AttemptState> = HashMap::new();
     let mut round_count: u64 = 0;
 
     info!(
         chain_id = ep.chain_id,
+        program = %source.program_id,
+        program_kind = %source.kind,
         "SVM event extractor 启动"
     );
 
@@ -679,7 +787,7 @@ async fn run_svm_event_extractor(
                 continue;
             }
 
-            match svm::poller::fetch_and_extract_events(&rpc, &sig).await {
+            match svm::poller::fetch_and_extract_events(&rpc, &sig, &source).await {
                 Ok(events) => {
                     let mut all_saved = true;
                     for ev in &events {
@@ -790,8 +898,10 @@ async fn run_evm_submitter(
     // SignerMiddleware 只构建一次，整个 submitter 生命周期复用。
     // 内部不缓存 nonce（每次 send_transaction 都 eth_getTransactionCount(pending)），
     // 所以多笔事件复用同一个 client 不会冲突；也省掉了每事件 wallet.clone() + new(...) 的开销。
+    let relayer_address = wallet.address();
     let client: EvmClient =
         SignerMiddleware::new(provider.clone(), wallet.with_chain_id(ep.chain_id));
+    let mut last_gas_alert: Option<std::time::Instant> = None;
 
     info!(
         chain_id = ep.chain_id,
@@ -830,6 +940,15 @@ async fn run_evm_submitter(
                 continue;
             }
         };
+
+        check_evm_gas_balance(
+            &provider,
+            relayer_address,
+            ep.chain_id,
+            pending.len(),
+            &mut last_gas_alert,
+        )
+        .await;
 
         // 打乱顺序：多 relayer 实例不会都从最早的 nonce 开始撞同一笔事件，
         // 把"被某 relayer 抢先上链"的概率均匀分布到所有 pending 事件上，
@@ -1095,6 +1214,17 @@ async fn process_svm_entry(
                 return;
             }
         }
+        // #1133：投票前再佐证一次来源（旧二进制落盘的事件 / 提取后发起的退款）。
+        if let Err(e) = svm::stake_proof::verify_source_before_vote(&event).await {
+            error!(
+                alert = "BRIDGE_VOTE_BLOCKED_SOURCE_UNPROVEN",
+                chain_id,
+                source_chain_id,
+                nonce,
+                "事件来源未通过链上佐证，本轮不投票（文件保留，需人工核查）: {e:#}"
+            );
+            return;
+        }
         // 广播（不等 finalized）
         match svm::submitter::broadcast_confirm_event(
             rpc, program_id, program_kind, keypair, usdc_mint, token_program, &event,
@@ -1316,6 +1446,17 @@ async fn process_evm_entry(
                 warn!(chain_id, source_chain_id, nonce, "查询 EVM nonce 状态失败: {e:#}");
                 return;
             }
+        }
+        // #1133：投票前再佐证一次来源（旧二进制落盘的事件 / 提取后发起的退款）。
+        if let Err(e) = svm::stake_proof::verify_source_before_vote(&event).await {
+            error!(
+                alert = "BRIDGE_VOTE_BLOCKED_SOURCE_UNPROVEN",
+                chain_id,
+                source_chain_id,
+                nonce,
+                "事件来源未通过链上佐证，本轮不投票（文件保留，需人工核查）: {e:#}"
+            );
+            return;
         }
         // 广播 EIP-1559 tx（不等回执）
         match evm::submitter::broadcast_confirm_event(client, contract, chain_id, &event).await {
