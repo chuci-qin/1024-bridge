@@ -250,12 +250,12 @@ Relayer 启动后自动从链上发现配置，无需手动指定桥接对。
 
 ## CI
 
-GitHub Actions 工作流 `.github/workflows/ci.yml` 在 push / PR 到 `main` 或 `xbx` 时自动运行：
+GitHub Actions 工作流 `.github/workflows/ci.yml` 在 push 到 `main` 或 PR 目标分支为 `main` 时自动运行：
 
-1. **Detect Changes** — 按目录变更跳过无关 job
-2. **EVM Tests** — Foundry `forge test`
+1. **Detect Changes** — 按目录变更跳过无关 job；工作流自身变更或无法确认比较基线时运行全部检查
+2. **EVM Tests** — Foundry `forge test` 和 `forge coverage --ir-minimum`，从 `contracts/evm/foundry.toml` 读取编译配置
 3. **SVM Tests** — Anchor `anchor test`
-4. **Relayer Build** — `cargo build` + `cargo clippy`
+4. **Relayer Build** — 构建 Docker 镜像（镜像内执行 Cargo release build），仅 push 事件登录 Docker Hub 并推送镜像
 
 ## 版本历史
 
