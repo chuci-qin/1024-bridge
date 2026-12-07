@@ -11,8 +11,8 @@ import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 /// @notice receiveWithAuthorization 是 EIP-3009 的"目标方校验"变体：
 /// USDC 合约内部校验 `from` 对 (to, value, validAfter, validBefore, nonce) 的 EIP-712 签名，
 /// 通过后把 `value` 从 `from` 转到调用者 `to`（msg.sender 必须等于 to）。
-/// 任何 EOA / 合约都能代付 gas 提交该调用，但只有 from 本人能签名，
-/// 因此 Bridge 把 `from` 视为真实 staker 是安全的。
+/// 任何地址均可提交桥的 stakeWithAuthorization；桥作为 to 调用本接口，
+/// USDC 校验 from 的签名，桥据此将 from 记录为付款人，而非外层调用者。
 interface IERC20WithAuthorization {
     function receiveWithAuthorization(
         address from,
@@ -29,11 +29,12 @@ interface IERC20WithAuthorization {
 
 /// @title Bridge1024 EVM 跨链桥合约
 /// @notice 本合约是 Bridge1024 跨链桥的 EVM 端实现，支持 stake（锁定）和 unlock（解锁）两种核心操作。
-/// 用户在源链 stake USDC 后，中继者（relayer）在目标链提交确认，达到 2/3 投票阈值后自动触发 unlock。
-/// 合约同时承担"发送方"和"接收方"双重角色。
+/// 用户在源链 stake USDC 后，中继者（relayer）在目标链提交确认，同一数据达到冻结阈值后触发 unlock。
+/// 阈值在该 nonce 首次有效确认时按 ceil(2N/3) 固定，N 为当时的中继者数量。
+/// 合约同时承担发送方和接收方角色，仅传递入金归属及接收地址，不解释接收方业务。
 /// 安全机制包括：紧急冻结与恢复、防重入、滑动窗口速率限制、最低储备金检查、白名单中继者投票确认。
-/// 角色体系：admin（多签，全权管理）、guardian（EOA，紧急冻结）、operator（EOA，skipNonce/退款发起 运维）、
-/// recovery（冷钱包，仅冻结后可更换 admin 并解冻）。
+/// 角色体系：admin（管理）、guardian（紧急冻结）、operator（skipNonce/退款运维）、
+/// recovery（仅冻结后可更换 admin 并解冻）；合约不限制角色地址为 EOA、多签或其他合约。
 contract Bridge1024 is Pausable, ReentrancyGuard {
     using SafeERC20 for IERC20;
     using SafeCast for uint256;
@@ -48,7 +49,7 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
     // ─── 自定义错误 ─────────────────────────────────────────────────────
     // 使用自定义 error 替代 require+字符串，节省部署和调用 gas
 
-    /// @notice 调用者不具备所需权限（非管理员或非白名单中继者）
+    /// @notice 调用者不具备当前操作所需权限
     error Unauthorized();
     /// @notice 传入了零地址，关键地址参数不允许为空
     error ZeroAddress();
@@ -69,13 +70,13 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
     error InvalidTargetContract();
     /// @notice 事件数据中的源链 ID 与配置不匹配
     error InvalidSourceChainId();
-    /// @notice 事件数据中的目标链 ID 与本链不匹配
+    /// @notice 事件数据中的目标链 ID 与配置的 localChainId 不匹配
     error InvalidTargetChainId();
-    /// @notice 解锁金额超出滑动窗口速率限制
+    /// @notice 解锁或退款金额超出共享的滑动窗口速率限制
     error RateLimitExceeded();
     /// @notice 单笔解锁金额超出最大单笔限额
     error SingleTransferExceeded();
-    /// @notice 金库余额不足以支付解锁金额并维持最低储备金
+    /// @notice 桥余额不足以支付解锁或退款金额并维持最低储备金
     error InsufficientReserve();
     /// @notice 该中继者已对此 nonce 提交过确认，不允许重复确认
     error RelayerAlreadyConfirmed();
@@ -105,9 +106,9 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
     error InvalidReceiver();
     /// @notice ETH 转账失败
     error ETHTransferFailed();
-    /// @notice 构造函数中角色地址存在重叠，违反角色分离原则
+    /// @notice 初始化或更新角色时地址存在不允许的重叠
     error RoleOverlap();
-    /// @notice 该 nonce 已被使用，客户端应使用不同的随机 nonce
+    /// @notice 该 nonce 已在本合约的 stakes 中使用，不能再次入金
     error NonceAlreadyUsed();
     /// @notice 退款尚未发起（第一步），不能直接执行第二步
     error RefundNotInitiated();
@@ -117,12 +118,12 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
     error RefundAlreadyInitiated();
     /// @notice 桥手续费超出允许的最大值 MAX_FEE
     error FeeTooHigh();
-    /// @notice 桥手续费大于等于 stake 金额，扣费后净额为零
+    /// @notice 本次入金总手续费大于等于实际到账金额，扣费后无正净额
     error FeeExceedsAmount();
     /// @notice EIP-3009 stakeWithAuthorization 调用时 gaslessFee 为 0（gasless 路径已熔断）
     error GaslessDisabled();
     /// @notice EIP-3009 authNonce 与 stake 参数的绑定哈希不匹配
-    /// （paymaster 试图替换签名内未覆盖的参数：bridgeNonce / amount / receiver / from）
+    /// 绑定内容包含 localChainId、本桥地址及 nonce / amount / receiver / from
     error AuthBindingMismatch();
 
     // ─── 数据结构 ─────────────────────────────────────────────────────
@@ -136,33 +137,33 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
         uint64 sourceChainId; // 源链 ID
         uint64 targetChainId; // 目标链 ID
         uint64 blockHeight; // stake 发生时的区块高度
-        uint64 rawAmount; // 用户实付全额（含手续费）
-        uint64 amount; // 跨链金额（源链 stake 扣除 bridgeFee 后的净额，目标链全额 unlock）
-        bytes32 sender; // 发送者地址（右对齐 bytes32）
+        uint64 rawAmount; // 源链桥实际收到的全额，尚未扣除桥的入金手续费
+        uint64 amount; // 扣除源链入金手续费后的净额（授权入金还扣 gaslessFee），目标链不再扣费
+        bytes32 sender; // 入金归属地址，不一定是付款人（EVM 右对齐 20B，SVM 原生 32B）
         bytes32 receiver; // 接收者地址（EVM 右对齐 20B，SVM 原生 32B）
-        uint64 nonce; // 客户端生成的随机唯一事件编号，防重放
+        uint64 nonce; // 源桥 stakes 内不重复的入金编号，目标桥独立按此编号防重放
     }
 
     /// @notice 按 nonce 聚合的确认收集状态，采用投票机制跟踪中继者对跨链事件的确认
     /// 每个 relayer 提交的 eventData 取 keccak256 哈希后投票，达到 frozenThreshold 时触发 unlock
-    /// 相比"第一个人说了算"，投票机制允许少数 relayer 提交错误数据而不影响正常流程
+    /// 不同数据分别计票；只有某一哈希达到冻结阈值才能解锁，错误投票可能影响能否凑足阈值
     struct NonceConfirmation {
         mapping(address => bool) confirmedRelayers; // 记录哪些中继者已确认，防重复
         mapping(bytes32 => uint8) hashVotes; // eventData 哈希 → 投票数
         bool isProcessed; // 是否已处理（unlock 或 skipNonce），防止重复操作
         bool isUnlocked; // 是否已实际解锁转账（仅 unlock 时为 true，skip 时为 false）
-        uint8 frozenThreshold; // 创建时冻结的解锁阈值（当时的 2/3 中继者数）
+        uint8 frozenThreshold; // 首次有效确认时冻结的 ceil(2N/3)，后续中继者变动不重算
     }
 
     /// @notice 每笔 stake 的链上记录，用于 refund 时验证退款金额和退款地址
     /// 三个字段打包在同一个 storage slot（address 20B + uint64 8B + bool 1B = 29B）
     struct StakeRecord {
-        address owner; // 原始 staker 地址，refund 只能退回给此地址
-        uint64 amount; // 用户实付全额（含手续费），退款时退还此金额
+        address owner; // 退款权利人：实际付款的 payer，与 Staked.sender 的归属 owner 可不同
+        uint64 amount; // 桥实际收到的全额（含桥收取的手续费），退款按此金额转出
         bool refunded; // 是否已退款，防止重复退款
     }
 
-    /// @notice EIP-3009 受权数据包，stakeWithAuthorization 的参数集合
+    /// @notice EIP-3009 授权数据包，stakeWithAuthorization 的参数集合
     /// 设计为 struct 以避免 stack-too-deep（10 个独立参数会超出非 viaIR 的栈预算），
     /// 同时给调用方一个明确的"USDC 签名相关字段"语义边界
     struct StakeAuthorization {
@@ -178,13 +179,13 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
     // ─── 状态变量：角色地址 ─────────────────────────────────────────────
 
     // ─── 以下两个变量打包在同一个 storage slot（20 + 8 = 28B） ───
-    /// @notice 管理员地址（多签钱包），部署者自动成为初始 admin
+    /// @notice 管理员地址，部署者自动成为初始 admin；可后续转交多签
     address public admin;
-    /// @notice 本链的链 ID
+    /// @notice 外部配置的本链协议 ID，不读取或校验 block.chainid
     uint64 public localChainId;
 
     // ─── 以下两个变量打包在同一个 storage slot（20 + 8 = 28B） ───
-    /// @notice USDC 代币合约地址
+    /// @notice 配置的 USDC 地址；configure 仅校验非零，不校验代码、接口或 decimals
     address public usdcContract;
     /// @notice 对端链的链 ID
     uint64 public peerChainId;
@@ -199,32 +200,31 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
     address[] public relayers;
 
     // ─── 以下两个变量打包在同一个 storage slot（20 + 1 = 21B） ───
-    /// @notice 守护者地址（EOA），仅有紧急冻结权限，冻结后只有 recovery 可恢复
-    /// 设计意图：admin 使用多签钱包保障安全性，guardian 使用 EOA 保障响应速度
+    /// @notice 守护者地址，仅有紧急冻结权限，冻结后只有 recovery 可恢复
     address public guardian;
     /// @notice 时间锁是否已激活，初始部署阶段为 false，admin 完成初始配置后调用 activateTimelock 启用
     bool public timelockActive;
 
-    /// @notice 运维者地址（EOA），负责日常运维操作（skipNonce、initiateRefund）
-    /// 泄露风险有界：只能发起退款（需等 6h 方可执行），不能动金库，admin 可随时更换/取消退款
+    /// @notice 运维者地址，可 skipNonce、发起退款及在延迟后执行退款；款项固定退给记录中的付款人
+    /// 无任意提款权限；admin 更换 operator 受暂停及已激活时间锁约束，取消退款不受这两项约束
     address public operator;
 
-    /// @notice 恢复地址（冷钱包/硬件多签），仅在紧急冻结后可更换 admin 并解冻
-    /// 泄露风险有界：单独持有无法操作（需 guardian 先冻结），不能直接转移资金
+    /// @notice 恢复地址，仅在冻结时可更换 admin、可选更换 guardian 并解冻
+    /// 无直接提款入口，但能在冻结时任命新的 admin；部署时可使用冷钱包或硬件多签
     address public recovery;
 
     // ─── recovery（20B）+ bridgeFee（8B）= 28B，打包在同一个 storage slot ───
 
-    /// @notice 桥手续费（USDC 原始精度 6 位小数），在 stake 时从用户金额中扣除
-    /// 扣除的手续费留在金库作为协议收入，Staked.amount 为扣费后的净额
+    /// @notice 桥手续费（USDC 原始精度 6 位小数），从桥实际收到的入金金额中扣除
+    /// 手续费留在桥内；授权入金还扣 gaslessFee，Staked.amount 为扣完本次全部费用后的净额
     uint64 public bridgeFee;
 
     // ─── 速率限制变量（滑动窗口算法） ─────────────────────────────────
     // 采用滑动窗口而非固定窗口，避免窗口边界处的突发解锁问题
-    // 使用 uint64 足以表示所有 USDC 金额（最大 ~1840 万亿 USDC）和时间戳（~5840 亿年）
+    // uint64 可表示最大约 18.4 万亿 USDC（6 位小数）和约 5840 亿年的秒数
     // 以下 4 个配置变量打包在同一个 storage slot（4 × 8B = 32B）
 
-    /// @notice 每个时间窗口内允许的最大解锁总额（为 0 表示不限制）
+    /// @notice 滑动窗口内解锁与退款共享的最大总额（为 0 表示不限制）
     uint64 public maxUnlockPerWindow;
     /// @notice 时间窗口的持续时长（秒），与 maxUnlockPerWindow 配合使用
     uint64 public windowDuration;
@@ -238,37 +238,37 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
 
     /// @notice 当前窗口的起始时间戳
     uint64 public currentWindowStart;
-    /// @notice 当前窗口内已使用的解锁额度
+    /// @notice 当前窗口内解锁与退款合计已使用的额度（仅开启速率限制时更新）
     uint64 public currentWindowUsage;
     /// @notice 上一个窗口的使用量，用于滑动窗口的加权计算
     uint64 public previousWindowUsage;
-    /// @notice 金库需维持的最低储备金，unlock 后余额不得低于此值
+    /// @notice 解锁或退款转出前要求保留的最低余额；管理员 withdrawToken 不受此限制
     uint64 public minimumReserve;
 
     // ─── 时间锁常量 ─────────────────────────────────────────────────────
 
-    /// @notice 管理操作的强制等待时间，激活后所有关键操作需经过此延迟才能执行
+    /// @notice 时间锁激活后，受 _consumeTimelock 保护的管理操作需等待的时长
     uint64 public constant TIMELOCK_DELAY = 24 hours;
     /// @notice 操作的执行窗口期，超过 eta + TIMELOCK_GRACE_PERIOD 后操作过期需重新调度
     uint64 public constant TIMELOCK_GRACE_PERIOD = 48 hours;
     /// @notice 退款操作的强制等待时间，operator 发起退款后需等待此延迟才能执行
-    /// 防止 operator 密钥泄露后立即执行退款造成双花
+    /// 为 admin 取消异常退款留出时间；本身不验证对端是否已经解锁或跳过
     uint64 public constant REFUND_DELAY = 6 hours;
     /// @notice 已调度操作的最早可执行时间戳，opHash => eta（0 表示未调度）
     mapping(bytes32 => uint64) public timelockEta;
 
-    /// @notice 按 nonce 存储投票确认进度（哈希投票计数和已确认的中继者）
-    /// isProcessed 字段同时承担原 processedNonces 的职责，节省每个 nonce 一个 storage slot
+    /// @notice 接收端按 nonce 存储投票及处理进度，与发送端 stakes 是两个独立的编号空间
+    /// isProcessed 同时阻止重复 unlock 和已 skipNonce 事件的后续确认
     mapping(uint64 => NonceConfirmation) public nonceConfirmations;
-    /// @notice 每笔 stake 的链上记录（owner + amount + refunded 打包在 1 slot）
+    /// @notice 发送端入金记录，所有 stake 入口共享此 nonce 空间；owner 字段保存实际付款人
     mapping(uint64 => StakeRecord) public stakes;
     /// @notice 退款发起时间戳，nonce => 发起时间（0 表示未发起）
-    /// 两步退款机制：operator 发起 → 等待 REFUND_DELAY → operator 或 staker 执行
+    /// 两步退款机制：operator 发起 → 等待 REFUND_DELAY → operator 或实际付款人执行
     mapping(uint64 => uint64) public refundInitiatedAt;
 
     /// @notice gasless 路径的额外服务费（USDC 6 位精度），在 stakeWithAuthorization 时
     /// 与 bridgeFee 一起从 stake 金额中扣除，两笔都留在金库
-    /// - 与 bridgeFee 完全对称：admin 通过 configureGaslessFee 调整（受 24h timelock 保护）
+    /// - admin 通过 configureGaslessFee 调整；时间锁激活后需经过 24h 延迟
     /// - 设为 0 即熔断 gasless 路径：stakeWithAuthorization 直接 revert，用户回落到 stake()
     /// - 单独占一个 storage slot（与 pendingAdmin 同 slot 还有空，但为保持追加式简洁不打包）
     uint64 public gaslessFee;
@@ -276,6 +276,8 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
     // ─── 事件 ───────────────────────────────────────────────────────────
 
     /// @notice 用户 stake（锁定）USDC 时触发，中继者监听此事件以发起目标链解锁
+    /// sender 表示入金归属 owner；由付款人指定 owner 时，不代表 owner 本人发起或签名
+    /// rawAmount 为桥实际到账全额，amount 为扣除本次全部入金手续费后的目标链解锁金额
     event Staked(
         bytes32 indexed sourceContract,
         bytes32 indexed targetContract,
@@ -298,7 +300,7 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
         uint64 indexed nonce,
         bytes32 dataHash
     );
-    /// @notice 确认达到阈值后成功解锁代币，字段布局与 Staked 完全一致
+    /// @notice 确认达到阈值后按 amount 转出代币，字段复制自源链事件；目标链不再扣桥费
     event Unlocked(
         bytes32 indexed sourceContract,
         bytes32 indexed targetContract,
@@ -326,7 +328,7 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
         address indexed oldAdmin,
         address indexed newAdmin
     );
-    /// @notice 桥核心参数变更（USDC 地址、对端合约、链 ID）
+    /// @notice 桥核心参数变更（USDC 地址、对端合约、链 ID、桥手续费）
     event BridgeConfigured(
         address indexed usdcContract,
         bytes32 peerContract,
@@ -357,9 +359,10 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
     );
     /// @notice 运维者跳过某 nonce，使其永远无法 unlock（接收端使用）
     event NonceSkipped(uint64 indexed nonce);
-    /// @notice 退款执行完成（两步退款第 2 步），退款至原始 staker 地址
+    /// @notice 退款执行完成（两步退款第 2 步），固定退至原入金记录的实际付款人
     event Refunded(uint64 indexed nonce, address indexed to, uint256 amount);
     /// @notice Operator 发起退款（两步退款第 1 步），开始 REFUND_DELAY 倒计时
+    /// owner 为记录中的实际付款人，可能不同于 Staked.sender 的入金归属地址
     event RefundInitiated(
         uint64 indexed nonce,
         address indexed owner,
@@ -378,7 +381,7 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
     );
     /// @notice 桥手续费变更
     event BridgeFeeConfigured(uint64 fee);
-    /// @notice gasless 路径服务费变更（受 24h timelock 保护；设为 0 即熔断 gasless 路径）
+    /// @notice gasless 路径服务费变更；设为 0 即禁用授权入金路径
     event GaslessFeeConfigured(uint64 fee);
     /// @notice Timelock 被激活，此后关键管理操作需经过延迟期
     event TimelockActivated();
@@ -412,10 +415,10 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
     // ─── 构造函数 ───────────────────────────────────────────────────────
 
     /// @notice 初始化桥合约，部署者自动成为初始 admin，后续可通过 proposeAdmin 转移给多签
-    /// @param _guardian 守护者地址（EOA），紧急冻结权限
-    /// @param _operator 运维者地址（EOA），skipNonce/退款发起 运维
-    /// @param _recovery 恢复地址（冷钱包），紧急冻结后用于更换 admin
-    /// 金库始终为合约自身地址 address(this)
+    /// @dev 四个角色须非零且互不重叠，不检查钱包类型；桥资金存放于 address(this)。
+    /// @param _guardian 守护者地址，具有紧急冻结权限
+    /// @param _operator 运维者地址，负责 skipNonce、发起及执行退款
+    /// @param _recovery 恢复地址，冻结后可更换 admin、可选更换 guardian 并解冻
     constructor(
         address _guardian,
         address _operator,
@@ -439,7 +442,7 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
         SELF_BYTES32 = _addressToBytes32(address(this));
     }
 
-    /// @notice 显式拒绝直接 ETH 转账，明确合约不接受 ETH 的意图
+    /// @notice 拒绝普通 ETH 转账；无法阻止部署前收款或强制转入
     receive() external payable {
         revert();
     }
@@ -452,7 +455,7 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
 
     // ─── 时间锁函数 ───────────────────────────────────────────────────
 
-    /// @notice 激活时间锁，此后 configure、configureRateLimits、configureBridgeFee、
+    /// @notice 激活时间锁，此后 configure、configureRateLimits、configureBridgeFee、configureGaslessFee、
     /// withdrawToken、withdrawETH、addRelayer、removeRelayer、rotateRelayer、
     /// proposeAdmin、setGuardian、setOperator、setRecovery 均需先调度再执行。
     /// 初始部署阶段不激活，允许管理员快速完成首次配置；一经激活不可撤销。
@@ -463,8 +466,10 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
     }
 
     /// @notice 调度一个需要时间锁的操作，TIMELOCK_DELAY 后方可执行
+    /// @dev data 必须与目标操作内 abi.encode 的字符串、参数顺序和类型一致，不是函数调用 calldata。
+    /// 本函数只登记哈希，不校验 data 是否对应可执行操作；过期后须先取消原调度才能重新调度。
     /// @param data ABI 编码的操作标识和参数，
-    ///   例如 abi.encode("configure", usdcAddr, peerContract, localChainId, peerChainId)
+    ///   例如 abi.encode("configure", usdcAddr, peerContract, localChainId, peerChainId, bridgeFee)
     function scheduleOperation(
         bytes calldata data
     ) external onlyAdmin whenNotPaused {
@@ -477,6 +482,7 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
     }
 
     /// @notice 取消一个已调度但尚未执行的操作
+    /// @dev 暂停时也可调用；仅删除时间锁记录，不能撤销已执行的配置或清除 pendingAdmin。
     /// @param opHash 待取消操作的哈希
     function cancelOperation(bytes32 opHash) external onlyAdmin {
         if (timelockEta[opHash] == 0) revert TimelockNotScheduled();
@@ -486,14 +492,13 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
 
     // ─── 管理员函数 ───────────────────────────────────────────────────
 
-    /// @notice 一次性配置桥的核心参数：USDC 地址、对端合约、链 ID
-    /// 这些参数在部署后通常只设置一次，合并为单个函数以减少交易次数并保证原子性
-    /// ⚠️ 警告：修改 peerContract 或链 ID 会导致所有进行中的 NonceConfirmation 因校验不匹配而永久卡住，
-    /// 受影响的 nonce 需通过 skipNonce + initiateRefund/executeRefund 流程处理退款。
-    /// @param _usdcContract USDC 代币合约地址
+    /// @notice 一起配置 USDC 地址、对端合约、两端协议链 ID 和桥手续费
+    /// @dev 修改对端合约或链 ID 可能使已有事件不再通过确认校验；本函数不清空任何入金或投票记录。
+    /// 后续解锁及历史入金退款均使用当前 usdcContract，不按入金时的代币地址分别记账。
+    /// @param _usdcContract 非零 USDC 地址；不校验接口或 decimals，金额按部署配置约定的原始单位使用
     /// @param _peerContract 对端桥合约地址
-    /// @param _localChainId 本链的链 ID
-    /// @param _peerChainId 对端链的链 ID
+    /// @param _localChainId 非零本链协议 ID，不要求等于 block.chainid
+    /// @param _peerChainId 非零对端协议 ID，不得与 _localChainId 相等
     /// @param _bridgeFee 桥手续费（不得超过 MAX_FEE，0 = 不收费）
     function configure(
         address _usdcContract,
@@ -533,8 +538,8 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
         );
     }
 
-    /// @notice 一次性配置所有速率限制参数，避免多次交易带来的中间状态风险
-    /// @param _maxPerWindow 每个时间窗口的最大解锁总额
+    /// @notice 一起更新所有限额和储备参数，并重置滑动窗口起点及已用额度
+    /// @param _maxPerWindow 解锁与退款共享的滑动窗口最大总额；与 _windowDuration 同为 0 时关闭限制
     /// @param _windowDuration 时间窗口持续时长（秒）
     /// @param _maxSingle 单笔最大解锁金额
     /// @param _maxStake 单笔最大 stake 金额（应匹配对端链的 _maxSingle，防止 stake 后无法 unlock）
@@ -595,7 +600,7 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
 
     /// @notice 配置 gasless 路径服务费（USDC 6 位精度），在 stakeWithAuthorization 时
     /// 与 bridgeFee 一起从 stake 金额中扣除。
-    /// - 与 configureBridgeFee 形态完全对称：受 24h timelock 保护、不超过 MAX_FEE
+    /// - 时间锁激活后需经过 24h 延迟；单项费用不得超过 MAX_FEE
     /// - 设为 0 即熔断 gasless 路径：stakeWithAuthorization 直接 revert GaslessDisabled
     /// - 不影响现有 stake() 路径
     /// @param fee gasless 服务费（USDC 6 位精度；不得超过 MAX_FEE；0 = 熔断）
@@ -670,11 +675,11 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
     }
 
     /// @notice 发起两步管理员转移（第一步：提议），新管理员必须主动调用 acceptAdmin 接受
-    /// 如需取消提议，使用 cancelOperation 取消对应的 timelock 调度
+    /// @dev cancelOperation 仅能取消尚未执行的时间锁调度，不能撤销本函数已写入的 pendingAdmin。
+    /// 再次执行有效提议可覆盖 pendingAdmin；没有单独取消已生效提议的入口。
     function proposeAdmin(address newAdmin) external onlyAdmin whenNotPaused {
         if (newAdmin == address(0)) revert ZeroAddress();
-        // 提前拒绝与现有角色重叠的提议，避免 timelock 调度被白白消耗、
-        // 以及 pendingAdmin 因 RoleOverlap 永远卡死在 acceptAdmin 阶段
+        // 在提议阶段拒绝角色重叠；acceptAdmin 时还会按届时角色再次检查。
         if (
             newAdmin == admin ||
             newAdmin == guardian ||
@@ -733,9 +738,9 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
         emit OperatorUpdated(old, _operator);
     }
 
-    /// @notice Guardian 紧急冻结合约，暂停所有 stake 和 unlock 操作
+    /// @notice Guardian 紧急冻结所有带 whenNotPaused 的入口，包括入金、解锁、退款、提款和常规配置
     /// 冻结后 admin 无法解除，只有 recovery 地址可通过 executeRecovery 恢复
-    /// Guardian 泄露的最坏情况是 DoS（需 recovery 解冻），不会丢失资金
+    /// @dev cancelOperation、cancelRefund 和查询仍可使用；guardian 本身没有提款权限。
     function emergencyFreeze() external whenNotPaused {
         if (msg.sender != guardian) revert Unauthorized();
         _pause();
@@ -743,9 +748,9 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
     }
 
     /// @notice Recovery 恢复合约：更换 admin、可选替换 guardian 并解除冻结
-    /// 仅在紧急冻结状态下可调用，确保 recovery 地址不能在正常状态下越权
+    /// 仅在冻结状态下可调用，不经过时间锁，并清除 pendingAdmin
     /// 允许同时替换 guardian 以打破恶意 guardian 反复冻结的 DoS 循环：
-    /// 若仅替换 admin，新 admin 需通过 setGuardian（24h timelock）才能换掉恶意 guardian，
+    /// 若仅替换 admin，新 admin 需通过 setGuardian（时间锁激活后延迟 24h）才能换掉恶意 guardian，
     /// 在此期间恶意 guardian 可不断 freeze→recovery→freeze，造成持续服务中断
     /// @param newAdmin 新的管理员地址
     /// @param newGuardian 新的守护者地址（传 address(0) 表示保留当前 guardian）
@@ -779,7 +784,7 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
         emit RecoveryExecuted(oldAdmin, newAdmin);
     }
 
-    /// @notice 设置 recovery 地址（受 timelock 保护）
+    /// @notice 设置 recovery 地址（时间锁激活后需先调度）
     /// @param _recovery 新的恢复地址
     function setRecovery(address _recovery) external onlyAdmin whenNotPaused {
         if (_recovery == address(0)) revert ZeroAddress();
@@ -795,8 +800,8 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
         emit RecoveryUpdated(old, _recovery);
     }
 
-    /// @notice 提取合约中的任意 ERC20 代币（受 Timelock 保护）
-    /// 用于处理误转入的代币或按需转移资金
+    /// @notice 管理员提取任意 ERC-20 代币，包括桥接资产；时间锁激活后需先调度
+    /// @dev 用于处理误转或转移资金，不执行解锁/退款的单笔限额、滑动窗口或最低储备金检查。
     /// @param token 代币合约地址
     /// @param amount 提取数量
     /// @param to 接收地址
@@ -815,6 +820,7 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
 
     /// @notice 提取合约中被强制发送的 ETH（如 selfdestruct、coinbase 奖励）
     /// 合约通过 receive() 拒绝直接 ETH 转账，但无法阻止 selfdestruct 强制发送
+    /// @dev 转出全部原生币余额；暂停时不能调用，时间锁激活后需先调度。
     /// @param to ETH 接收地址
     function withdrawETH(
         address payable to
@@ -828,9 +834,9 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
         emit ETHWithdrawn(to, balance);
     }
 
-    /// @notice 跳过某 nonce，将其永久标记为已处理（接收端使用）
-    /// 用于 unlock 永久失败时，operator 封死该 nonce 的解锁可能，配合发送端退款流程退还用户资金
-    /// ⚠️ 必须在对端链 initiateRefund 之前调用，否则存在双花风险
+    /// @notice 在接收端永久阻止指定 nonce 解锁，不修改本合约的发送端 stakes 记录
+    /// @dev 退款流程须先确认目标链 skipNonce 成功，再在源链发起退款；本函数不自动触发源链退款。
+    /// 两端合约不验证对方的跳过或退款状态，该先后关系由运维流程保证，避免解锁与退款同时发生。
     /// @param nonce 要跳过的 nonce 编号
     function skipNonce(uint64 nonce) external onlyOperator whenNotPaused {
         if (nonceConfirmations[nonce].isProcessed) revert AlreadyProcessed();
@@ -840,7 +846,7 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
 
     /// @notice 发起退款（两步退款的第 1 步，仅 operator 可调用）
     /// 记录发起时间戳，需等待 REFUND_DELAY 后才能执行第 2 步
-    /// 时间窗口内 admin 可取消，用于防止 operator 密钥泄露后的双花攻击
+    /// @dev 发起前须确认对端 skipNonce 成功，本合约不验证对端状态；执行前 admin 均可取消。
     /// @param nonce 要退款的 stake nonce
     function initiateRefund(uint64 nonce) external onlyOperator whenNotPaused {
         StakeRecord storage record = stakes[nonce];
@@ -852,9 +858,10 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
         emit RefundInitiated(nonce, record.owner, record.amount);
     }
 
-    /// @notice 执行退款（两步退款的第 2 步，operator 或原始 staker 均可调用）
-    /// 需等待 REFUND_DELAY 后方可执行，受速率限制和储备金约束
-    /// ⚠️ 必须先在对端链 skipNonce 封死 unlock，再发起退款，否则存在双花风险
+    /// @notice 执行退款（两步退款的第 2 步，operator 或实际付款人均可调用）
+    /// @dev 等待 REFUND_DELAY 后，将记录金额（含入金手续费）固定退给 stakes[nonce].owner，即实际付款人。
+    /// 使用当前 usdcContract；受暂停、共享速率限制和储备金约束，不受 maxSingleUnlock 限制。
+    /// 不验证对端状态，须由运维保证已先在对端跳过该 nonce。
     /// @param nonce 要退款的 stake nonce
     function executeRefund(uint64 nonce) external whenNotPaused nonReentrant {
         StakeRecord storage record = stakes[nonce];
@@ -952,8 +959,8 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
         );
     }
 
-    /// @notice 查询某个 nonce 的处理状态及指定 relayer 的投票状态
-    /// @param nonce 跨链事件的 nonce
+    /// @notice 查询接收端 nonce 的处理状态及指定 relayer 的投票状态，不查询本地入金或退款
+    /// @param nonce 待确认的跨链事件编号
     /// @param relayer 要查询的中继者地址
     /// @return isProcessed 该 nonce 是否已处理（达阈值解锁 或 skipNonce 跳过）
     /// @return relayerConfirmed 该 relayer 是否已对该 nonce 投票
@@ -965,9 +972,9 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
     // ─── 公共函数 ───────────────────────────────────────────────────────
 
     /// @notice 用户将 USDC 锁定（stake）到桥合约中，发起跨链转移
-    /// 使用"转账前后余额差"模式获取实际到账金额，兼容有手续费的代币
-    /// nonce 由客户端生成随机值传入，合约校验唯一性（防止碰撞和重放）
-    /// @param nonce 客户端生成的随机唯一编号，标识本次跨链事件
+    /// @dev 调用者须先授权桥扣款；按桥转账前后的余额差记账，事件归属及退款地址均为 msg.sender。
+    /// nonce 由调用方提供，仅在本合约的 stakes 中校验未使用；入金计量不保证任意代币的完整桥接兼容性。
+    /// @param nonce 当前桥实例中未使用的入金编号，所有入金入口共享
     /// @param amount 用户希望锁定的 USDC 数量
     /// @param receiver 目标链上接收者地址（EVM 右对齐 20B，SVM 原生 32B）
     function stake(
@@ -975,12 +982,36 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
         uint256 amount,
         bytes32 receiver
     ) external whenNotPaused nonReentrant {
+        _stake(nonce, amount, receiver, msg.sender);
+    }
+
+    /// @notice 付款人锁定自己的 USDC，并指定本次入金的 owner
+    /// @dev 从 msg.sender 扣款；owner 无需签名或授权。事件归属为 owner，退款退回付款人。
+    /// @param nonce 当前桥实例中未使用的入金编号，与其他入金入口共享 stakes 记录
+    /// @param amount 付款人希望锁定的 USDC 数量
+    /// @param receiver 目标链上接收者地址（EVM 右对齐 20B，SVM 原生 32B）
+    /// @param owner 非零的入金归属地址，不改变退款接收人
+    function stake(
+        uint64 nonce,
+        uint256 amount,
+        bytes32 receiver,
+        address owner
+    ) external whenNotPaused nonReentrant {
+        _stake(nonce, amount, receiver, owner);
+    }
+
+    /// @dev 从 msg.sender 扣款并记录退款地址；外部入口负责暂停和重入保护。
+    function _stake(
+        uint64 nonce,
+        uint256 amount,
+        bytes32 receiver,
+        address owner
+    ) internal returns (uint64 stakeAmount) {
         if (amount == 0) revert ZeroAmount();
-        if (receiver == bytes32(0)) revert ZeroAddress();
+        if (receiver == bytes32(0) || owner == address(0)) revert ZeroAddress();
         if (usdcContract == address(0)) revert UsdcNotConfigured();
         if (stakes[nonce].owner != address(0)) revert NonceAlreadyUsed();
 
-        uint64 stakeAmount;
         {
             IERC20 usdc = IERC20(usdcContract);
             uint256 balanceBefore = usdc.balanceOf(address(this));
@@ -1000,6 +1031,7 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
             eventAmount = stakeAmount - bridgeFee;
         }
 
+        // 退款记录保存实际付款人；指定的 owner 只用于事件归属。
         stakes[nonce] = StakeRecord(msg.sender, stakeAmount, false);
 
         emit Staked(
@@ -1010,25 +1042,20 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
             block.number.toUint64(),
             stakeAmount,
             eventAmount,
-            _addressToBytes32(msg.sender),
+            _addressToBytes32(owner),
             receiver,
             nonce
         );
     }
 
-    /// @notice EIP-3009 风格入金：用户单签 EIP-712 即可，任意 EOA（通常是平台 paymaster）
-    /// 都可代付 gas 提交此调用，省掉 approve 步骤。合约自动扣 bridgeFee + gaslessFee。
-    ///
-    /// 安全机制：
-    /// 1. `auth.from` 是 USDC EIP-3009 签名里的字段，由 USDC 合约本身校验签名 → 不依赖 msg.sender
-    /// 2. `auth.authNonce` 必须等于 `keccak256(domain_sep || nonce || amount || receiver || from)`
-    ///    domain_sep = ("Bridge1024.stakeWithAuth.v1", chainId, address(this))
-    ///    这把 stake 参数与 USDC 签名强绑定 —— paymaster 任何一项被换都会 revert AuthBindingMismatch
-    /// 3. `gaslessFee == 0` 时直接 revert GaslessDisabled（admin 熔断开关）
-    /// 4. 与 `stake()` 共享 stakes 与 nonceConfirmations 的 nonce 命名空间，互不冲突
-    /// 5. refund 路径不变：stakes[nonce].owner = auth.from，executeRefund 退给真实用户
-    ///
-    /// @param nonce 跨链事件唯一编号（uint64，客户端生成）
+    /// @notice EIP-3009 授权入金：用户签署 EIP-712 授权后，任意地址可提交，无需提前 approve。
+    /// 从实际到账金额扣除 bridgeFee + gaslessFee；gaslessFee 为 0 时此入口禁用。
+    /// @dev USDC 校验 auth.from 的签名；付款人、事件归属及退款地址均为 auth.from，而非 msg.sender。
+    /// auth.authNonce 必须等于 keccak256(abi.encode("Bridge1024.stakeWithAuth.v1",
+    /// localChainId, address(this), nonce, amount, receiver, auth.from))，使用上述字段原有类型进行编码。
+    /// 所有入金入口共享 stakes 的 nonce 空间；接收端 nonceConfirmations 使用独立空间。
+    /// 授权不绑定 bridgeFee、gaslessFee 或 peerContract，入金使用执行时配置。
+    /// @param nonce 当前桥实例中未使用的入金编号（uint64，调用方提供）
     /// @param amount 用户希望锁定的 USDC 数量（USDC 6 位精度的原始 uint256）
     /// @param receiver 目标链上接收者地址（EVM 右对齐 20B，SVM 原生 32B）
     /// @param auth EIP-3009 授权数据包（见 StakeAuthorization 结构体注释）
@@ -1047,9 +1074,8 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
         // 绑定：把入金参数哈希塞进 EIP-3009 的 authNonce 字段。
         // 用户钱包对 EIP-3009 typed-data 只能看到不透明的 32B nonce，靠 dApp UI 展示分项；
         // 此处硬校验确保 paymaster 不能擅自换 (bridgeNonce | amount | receiver | from) 任一项。
-        // 用 localChainId（合约自身视角）而非 block.chainid，与 Staked.sourceChainId、
-        // confirmEvent 的链 ID 校验保持一致；admin 重配置 localChainId 时所有在飞 gasless
-        // 签名同步失效（用户需用新 chainId 重签）。
+        // 绑定使用配置的 localChainId，而非 block.chainid，与桥事件及确认校验保持一致。
+        // 修改 localChainId 后，按旧 ID 生成的绑定值不再匹配当前配置，需按新配置重新签名。
         if (auth.authNonce != keccak256(abi.encode(
             "Bridge1024.stakeWithAuth.v1",
             localChainId, address(this),
@@ -1061,7 +1087,7 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
             IERC20 usdc = IERC20(usdcContract);
             uint256 balanceBefore = usdc.balanceOf(address(this));
             // USDC 内部对 (from, address(this), value, validAfter, validBefore, authNonce)
-            // 做 EIP-712 签名校验，并把 used nonce 写进自己的位图；任何已用 nonce 都会 revert
+            // 做 EIP-712 签名校验并记录 from 的授权 nonce 已使用，防止重复使用同一授权。
             IERC20WithAuthorization(usdcContract).receiveWithAuthorization(
                 auth.from,
                 address(this),
@@ -1080,8 +1106,8 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
             stakeAmount = actualAmount.toUint64();
         }
 
-        // 扣费：bridgeFee + gaslessFee 一起从 stakeAmount 中扣，两笔都留在 vault
-        // refund 时仍按 stakeAmount 全额退给用户（含两笔 fee），paymaster 自担 gas 损失
+        // bridgeFee + gaslessFee 从 stakeAmount 中扣除并留在桥内，不自动付给提交者。
+        // 退款仍按 stakeAmount 全额退给付款人（含两笔费用），不补偿提交交易的 gas。
         // 用 scoped block 让 totalFee 在 emit 前出栈，给 emit 的 10 个 arg 腾位置
         uint64 eventAmount;
         {
@@ -1109,14 +1135,13 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
 
     /// @notice 中继者确认某笔跨链事件（投票机制）
     /// 每个 relayer 提交 eventData，合约对数据取哈希后投票计数
-    /// 当同一哈希的投票数达到 2/3 阈值时，自动触发 USDC 解锁
-    /// 少数 relayer 提交错误数据不影响正常流程，多数正确即可通过
+    /// @dev 首次有效确认按当前中继者数量 N 冻结 ceil(2N/3) 阈值，后续名单变化不重算。
+    /// 同一数据达到阈值且限额、余额检查通过才会解锁；同一中继者不能改投其他数据。
     /// @param eventData 跨链事件数据
     function confirmEvent(
         BridgeEventData calldata eventData
     ) external onlyWhitelistedRelayer whenNotPaused nonReentrant {
-        // ── 幂等性检查优先：AlreadyProcessed / RelayerAlreadyConfirmed 是最常见的
-        // revert 路径（另一个 relayer 已达阈值），提前到参数校验之前可省 ~8k gas ──
+        // 优先拒绝已处理事件或重复投票，避免继续进行参数和配置校验。
         NonceConfirmation storage confirmation = nonceConfirmations[
             eventData.nonce
         ];
@@ -1198,11 +1223,8 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
 
     // ─── 内部函数 ─────────────────────────────────────────────────────
 
-    /// @dev 统一的转出限额检查：滑动窗口速率限制 + 金库储备不变量
-    /// 此处不校验 maxSingleUnlock：confirmEvent 在入口已早拒，
-    /// executeRefund 对应的 stake 已在入金时通过 maxStakeAmount 把关，
-    /// 不变量"能 stake 就能 refund"要求退款路径不再受 maxSingleUnlock 约束，
-    /// 否则事后调小该限额会导致历史 stake 的退款被永久卡住
+    /// @dev 解锁与退款共用滑动窗口额度和最低储备金检查。
+    /// maxSingleUnlock 仅由 confirmEvent 检查；退款不受此单笔限额影响，仍须通过本函数的检查。
     /// @param amount 本次转出金额
     function _checkTransferLimits(uint64 amount) internal {
         _checkRateLimit(amount);
@@ -1215,7 +1237,7 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
     }
 
     /// @dev 消费时间锁：若 timelock 未激活则直接放行（初始部署阶段）；
-    /// 若已激活则校验操作是否已调度且延迟期已过，通过后删除调度记录
+    /// 若已激活则校验已调度、延迟已过且未超出执行窗口，通过后删除调度记录
     function _consumeTimelock(bytes32 opHash) internal {
         if (!timelockActive) return;
         uint64 eta = timelockEta[opHash];
@@ -1263,8 +1285,8 @@ contract Bridge1024 is Pausable, ReentrancyGuard {
         currentWindowUsage = (uint256(currentWindowUsage) + amount).toUint64();
     }
 
-    /// @dev 金库储备不变量检查：确保解锁后金库余额不低于最低储备金要求
-    /// 这是最后一道安全防线，防止金库被完全掏空
+    /// @dev 转出前检查当前余额至少为解锁/退款金额加 minimumReserve；0 储备允许余额全部转出。
+    /// 仅用于解锁和退款，不限制管理员 withdrawToken。
     /// @param unlockAmount 本次请求的解锁/退款金额
     function _checkVaultInvariant(uint64 unlockAmount) internal view {
         uint256 vaultBalance = IERC20(usdcContract).balanceOf(

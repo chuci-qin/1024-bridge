@@ -2,9 +2,9 @@ name: Bridge1024 CI
 
 on:
   push:
-    branches: [main, xbx]
+    branches: [main]
   pull_request:
-    branches: [main, xbx]
+    branches: [main]
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,6 +15,9 @@ jobs:
   changes:
     name: Detect Changes
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       evm: ${{ steps.filter.outputs.evm }}
       svm: ${{ steps.filter.outputs.svm }}
@@ -28,29 +31,49 @@ jobs:
         id: filter
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            BASE=${{ github.event.pull_request.base.sha }}
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            ci_base="$PR_BASE_SHA"
           else
             # 比较上次 CI 成功的 commit，而非上次 push 的 HEAD
             # 这样即使上次失败，未通过测试的变更不会被跳过
-            BASE=$(gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?branch=${{ github.ref_name }}&status=success&per_page=1" \
-              --jq '.workflow_runs[0].head_sha' 2>/dev/null || echo "")
+            ci_base=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+              -f branch="$GITHUB_REF_NAME" -f event=push -f status=success -f per_page=1 \
+              --jq '.workflow_runs[0].head_sha // empty' 2>/dev/null || true)
           fi
 
-          # 首次运行或查询失败时回退到 HEAD~1
-          if [ -z "$BASE" ] || [ "$BASE" = "null" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
-            BASE=HEAD~1
+          # 无可靠基线时运行全部检查，避免首次运行、查询失败或强推后漏测较早的提交。
+          ci_evm=true
+          ci_svm=true
+          ci_relayer=true
+          if [ -n "$ci_base" ] &&
+             git cat-file -e "$ci_base^{commit}" 2>/dev/null &&
+             git merge-base --is-ancestor "$ci_base" HEAD &&
+             ci_changed=$(git diff --no-renames --name-only "$ci_base" HEAD); then
+            echo "Base commit: $ci_base"
+            echo "Changed files:"
+            echo "$ci_changed"
+            ci_evm=false
+            ci_svm=false
+            ci_relayer=false
+            while IFS= read -r ci_path; do
+              case "$ci_path" in
+                .github/workflows/ci.yml) ci_evm=true; ci_svm=true; ci_relayer=true ;;
+                contracts/evm/*) ci_evm=true ;;
+                contracts/svm/*) ci_svm=true ;;
+                relayer/*) ci_relayer=true ;;
+              esac
+            done <<< "$ci_changed"
+          else
+            echo "No reliable base commit; running all checks."
           fi
 
-          echo "Base commit: $BASE"
-          CHANGED=$(git diff --name-only "$BASE" HEAD || git diff --name-only HEAD~1 HEAD)
-          echo "Changed files:"
-          echo "$CHANGED"
-
-          echo "evm=$(echo "$CHANGED" | grep -q '^contracts/evm/' && echo true || echo false)" >> "$GITHUB_OUTPUT"
-          echo "svm=$(echo "$CHANGED" | grep -q '^contracts/svm/' && echo true || echo false)" >> "$GITHUB_OUTPUT"
-          echo "relayer=$(echo "$CHANGED" | grep -q '^relayer/' && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          {
+            echo "evm=$ci_evm"
+            echo "svm=$ci_svm"
+            echo "relayer=$ci_relayer"
+          } >> "$GITHUB_OUTPUT"
 
   evm-tests:
     name: EVM Contract Tests
@@ -61,11 +84,18 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.5.1
       - name: Install dependencies
         working-directory: contracts/evm
         run: |
-          forge install OpenZeppelin/openzeppelin-contracts --no-git
-          forge install foundry-rs/forge-std --no-git
+          forge install OpenZeppelin/openzeppelin-contracts@v5.6.1 --no-git
+          forge install foundry-rs/forge-std@v1.15.0 --no-git
+      - name: Show compiler configuration
+        working-directory: contracts/evm
+        run: |
+          forge --version
+          forge config --json | jq '{solc, evm_version, optimizer, optimizer_runs}'
       - name: Run Forge tests
         working-directory: contracts/evm
         run: forge test -vvv
@@ -154,6 +184,7 @@ jobs:
           echo "sha=sha-$SHA_SHORT" >> "$GITHUB_OUTPUT"
 
       - name: Login to Docker Hub
+        if: github.event_name == 'push'
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}

@@ -10,11 +10,11 @@
     "recovery_svm": "ACJkW5kvXfCoCPhCe3Vt3k1sU1PWxYXDSZ6qaVs8uVud"
   },
   "1024": {
-    "program_id": "8Ksus235R18ibdCBviWhiJhkKmFwakPcds2AvvA5zESv",
+    "program_id": "AeuwyMm5WDdi8gBVYSCA5npfuLM8enXKnb6ERroXjdy3",
     "usdc_mint": "AKmZqjs7D23nbpETowGgjcx4tcpBgr3Z2QqnJfj1yYAg"
   },
   "solana": {
-    "program_id": "3Bu9Qb8i2okv4ZKnuegLpmDqRQq866JtMgy9DnmzNgDW",
+    "program_id": "7p4bQHEzwJiuUVvqxGJ62yzU8XrAJwNpDMdySebiZVLX",
     "usdc_mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
   },
   "evm": {
@@ -23,11 +23,11 @@
       "usdc": ""
     },
     "ethereum": {
-      "bridge": "0x9d7D6A9b4C14824069d947ef54Fe9f52a8b1B13a",
+      "bridge": "0xe283155ca35dE7410Deee4a4bB5C5949F9264A70",
       "usdc": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
     },
     "base": {
-      "bridge": "0xc2E33DfF350777793B15C79781a73F967A0e6a5A",
+      "bridge": "0xEb183287e870B4dCDE9Da93005b320B5088702c1",
       "usdc": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
     }
   }

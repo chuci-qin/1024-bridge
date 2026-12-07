@@ -5,8 +5,8 @@ resolution = true
 skip-lint = false
 
 [programs.localnet]
-bridge1024 = "7mXG6UYSDbo1yC11Hcm4C7ptWM4YppLcDqjSkM5dfihc"
-bridge1024_hub = "7cyUjZJgkKrcYM8GRnWrQBHreKE7WMPktSPBVDksAZBB"
+bridge1024 = "GX1qUH8z5VgLF97HzEcL6sw8VNbtCi7XLJzopeDnJEZo"
+bridge1024_hub = "AeuwyMm5WDdi8gBVYSCA5npfuLM8enXKnb6ERroXjdy3"
 
 [registry]
 url = "https://api.apr.dev"

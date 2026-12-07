@@ -13,7 +13,7 @@ use events::*;
 use helpers::*;
 use state::*;
 
-declare_id!("7mXG6UYSDbo1yC11Hcm4C7ptWM4YppLcDqjSkM5dfihc");
+declare_id!("GX1qUH8z5VgLF97HzEcL6sw8VNbtCi7XLJzopeDnJEZo");
 
 /// 硬编码的初始管理员地址（2XVdXwC235qFXSm5egXpWyNY9xaiShFD5HKGrEhQNEFY）。
 /// 部署前必须设置为实际部署者的公钥。

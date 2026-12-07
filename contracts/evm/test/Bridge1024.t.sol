@@ -8,6 +8,8 @@ import "forge-std/Test.sol";
 import "../src/Bridge1024.sol";
 import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
 // ============ Mock Tokens ============
 
@@ -151,6 +153,30 @@ contract ReentrantUSDC is ERC20 {
             );
         }
         _transfer(from, to, value);
+    }
+}
+
+contract StakeCallbackToken is MockUSDCWithAuth {
+    Bridge1024 private _bridge;
+    bool private _armed;
+    bool public callbackSucceeded;
+    bytes public callbackError;
+
+    function arm(Bridge1024 bridge) external {
+        _bridge = bridge;
+        _armed = true;
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        super._update(from, to, value);
+        if (_armed) {
+            _armed = false;
+            try _bridge.stake(2, 1e6, bytes32(uint256(1)), from) {
+                callbackSucceeded = true;
+            } catch (bytes memory reason) {
+                callbackError = reason;
+            }
+        }
     }
 }
 
@@ -3393,5 +3419,267 @@ contract Bridge1024GaslessTest is Test {
         vm.prank(paymaster);
         vm.expectRevert(abi.encodeWithSignature("ReentrancyGuardReentrantCall()"));
         bridge.stakeWithAuthorization(1, 500e6, defaultReceiver, auth);
+    }
+}
+
+// ============ 指定 owner 入金测试 ============
+
+/// @notice Tests the generic bridge directly, without any wallet or factory dependency.
+contract Bridge1024StakeTest is Test {
+    Bridge1024 internal bridge;
+    MockUSDCWithAuth internal token;
+    address internal guardian = makeAddr("owner-stake-guardian");
+    address internal operator = makeAddr("owner-stake-operator");
+    address internal recovery = makeAddr("owner-stake-recovery");
+    address internal owner = makeAddr("owner-stake-beneficiary");
+    address internal payer;
+    uint256 internal payerKey;
+    bytes32 internal constant PEER = keccak256("peer-bridge");
+    bytes32 internal constant RECEIVER = keccak256("destination-receiver");
+
+    event Staked(
+        bytes32 indexed sourceContract,
+        bytes32 indexed targetContract,
+        uint64 sourceChainId,
+        uint64 targetChainId,
+        uint64 blockHeight,
+        uint64 rawAmount,
+        uint64 amount,
+        bytes32 sender,
+        bytes32 receiver,
+        uint64 nonce
+    );
+
+    event RefundInitiated(uint64 indexed nonce, address indexed owner, uint64 amount);
+    event Refunded(uint64 indexed nonce, address indexed to, uint256 amount);
+
+    function setUp() public {
+        vm.chainId(8453);
+        vm.warp(100_000);
+        (payer, payerKey) = makeAddrAndKey("owner-stake-payer");
+        bridge = new Bridge1024(guardian, operator, recovery);
+        token = new MockUSDCWithAuth();
+        bridge.configure(address(token), PEER, 8453, 91024, 500_000);
+        token.mint(payer, 1_000e6);
+        token.mint(owner, 1_000e6);
+        vm.prank(payer);
+        token.approve(address(bridge), type(uint256).max);
+    }
+
+    function test_PayerFundsDepositAndChoosesOwnerAndReceiver() public {
+        bridge.configureGaslessFee(9e6);
+        vm.expectEmit(true, true, false, true, address(bridge));
+        emit Staked(
+            bytes32(uint256(uint160(address(bridge)))),
+            PEER,
+            8453,
+            91024,
+            uint64(block.number),
+            100e6,
+            99_500_000,
+            bytes32(uint256(uint160(owner))),
+            RECEIVER,
+            7
+        );
+        vm.prank(payer);
+        bridge.stake(7, 100e6, RECEIVER, owner);
+        assertEq(token.balanceOf(payer), 900e6);
+        assertEq(token.balanceOf(owner), 1_000e6);
+        assertEq(token.balanceOf(address(bridge)), 100e6);
+        assertEq(token.allowance(owner, address(bridge)), 0);
+        (address refundRecipient, uint64 amount, bool refunded) = bridge.stakes(7);
+        assertEq(refundRecipient, payer);
+        assertEq(amount, 100e6);
+        assertFalse(refunded);
+    }
+
+    function test_OwnerApprovalCannotReplacePayerApproval() public {
+        vm.prank(payer);
+        token.approve(address(bridge), 0);
+        vm.prank(owner);
+        token.approve(address(bridge), 100e6);
+        vm.prank(payer);
+        vm.expectRevert(
+            abi.encodeWithSignature("ERC20InsufficientAllowance(address,uint256,uint256)", address(bridge), 0, 100e6)
+        );
+        bridge.stake(7, 100e6, RECEIVER, owner);
+        _assertNoDeposit(7);
+        assertEq(token.allowance(owner, address(bridge)), 100e6);
+    }
+
+    function test_ZeroOwnerCannotConsumeFundsOrLeaveNonceReusable() public {
+        vm.prank(payer);
+        vm.expectRevert(Bridge1024.ZeroAddress.selector);
+        bridge.stake(7, 100e6, RECEIVER, address(0));
+        _assertNoDeposit(7);
+        vm.prank(payer);
+        bridge.stake(7, 100e6, RECEIVER, owner);
+        vm.prank(payer);
+        vm.expectRevert(Bridge1024.NonceAlreadyUsed.selector);
+        bridge.stake(7, 100e6, RECEIVER, owner);
+        assertEq(token.balanceOf(payer), 900e6);
+    }
+
+    function test_RefundReturnsFullAmountToPayerAndOwnerCannotExecute() public {
+        vm.prank(payer);
+        bridge.stake(7, 100e6, RECEIVER, owner);
+        vm.expectEmit(true, true, false, true, address(bridge));
+        emit RefundInitiated(7, payer, 100e6);
+        vm.prank(operator);
+        bridge.initiateRefund(7);
+        vm.warp(block.timestamp + bridge.REFUND_DELAY());
+        vm.prank(owner);
+        vm.expectRevert(Bridge1024.Unauthorized.selector);
+        bridge.executeRefund(7);
+        vm.expectEmit(true, true, false, true, address(bridge));
+        emit Refunded(7, payer, 100e6);
+        vm.prank(payer);
+        bridge.executeRefund(7);
+        assertEq(token.balanceOf(payer), 1_000e6);
+        assertEq(token.balanceOf(owner), 1_000e6);
+        assertEq(token.balanceOf(address(bridge)), 0);
+        (address refundRecipient, uint64 amount, bool refunded) = bridge.stakes(7);
+        assertEq(refundRecipient, payer);
+        assertEq(amount, 100e6);
+        assertTrue(refunded);
+        vm.prank(payer);
+        vm.expectRevert(Bridge1024.AlreadyRefunded.selector);
+        bridge.executeRefund(7);
+        vm.prank(payer);
+        vm.expectRevert(Bridge1024.NonceAlreadyUsed.selector);
+        bridge.stake(7, 100e6, RECEIVER, payer);
+    }
+
+    function test_OperatorExecutionStillRefundsPayer() public {
+        vm.prank(payer);
+        bridge.stake(7, 100e6, RECEIVER, owner);
+        vm.prank(operator);
+        bridge.initiateRefund(7);
+        vm.warp(block.timestamp + bridge.REFUND_DELAY());
+        vm.expectEmit(true, true, false, true, address(bridge));
+        emit Refunded(7, payer, 100e6);
+        vm.prank(operator);
+        bridge.executeRefund(7);
+        assertEq(token.balanceOf(payer), 1_000e6);
+        assertEq(token.balanceOf(owner), 1_000e6);
+        assertEq(token.balanceOf(operator), 0);
+        assertEq(token.balanceOf(address(bridge)), 0);
+    }
+
+    function testFuzz_AllBaseDepositEntriesShareNonce(uint64 nonce, uint8 firstEntry) public {
+        firstEntry = uint8(bound(firstEntry, 0, 2));
+        bridge.configureGaslessFee(50_000);
+        Bridge1024.StakeAuthorization memory auth = _auth(nonce);
+        if (firstEntry == 0) {
+            vm.prank(payer);
+            bridge.stake(nonce, 100e6, RECEIVER);
+        } else if (firstEntry == 1) {
+            vm.prank(payer);
+            bridge.stake(nonce, 100e6, RECEIVER, owner);
+        } else {
+            bridge.stakeWithAuthorization(nonce, 100e6, RECEIVER, auth);
+        }
+        vm.prank(payer);
+        vm.expectRevert(Bridge1024.NonceAlreadyUsed.selector);
+        bridge.stake(nonce, 100e6, RECEIVER);
+        vm.prank(payer);
+        vm.expectRevert(Bridge1024.NonceAlreadyUsed.selector);
+        bridge.stake(nonce, 100e6, RECEIVER, owner);
+        vm.expectRevert(Bridge1024.NonceAlreadyUsed.selector);
+        bridge.stakeWithAuthorization(nonce, 100e6, RECEIVER, auth);
+        assertEq(token.balanceOf(payer), 900e6);
+        assertEq(token.balanceOf(owner), 1_000e6);
+        assertEq(token.balanceOf(address(bridge)), 100e6);
+        (address refundRecipient, uint64 amount,) = bridge.stakes(nonce);
+        assertEq(refundRecipient, payer);
+        assertEq(amount, 100e6);
+    }
+
+    function test_PausedBridgeRejectsStake() public {
+        vm.prank(guardian);
+        bridge.emergencyFreeze();
+        vm.prank(payer);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        bridge.stake(7, 100e6, RECEIVER, owner);
+        _assertNoDeposit(7);
+    }
+
+    function test_ZeroAmountAndReceiverAreRejected() public {
+        vm.prank(payer);
+        vm.expectRevert(Bridge1024.ZeroAmount.selector);
+        bridge.stake(7, 0, RECEIVER, owner);
+        vm.prank(payer);
+        vm.expectRevert(Bridge1024.ZeroAddress.selector);
+        bridge.stake(7, 100e6, bytes32(0), owner);
+        _assertNoDeposit(7);
+    }
+
+    function test_StakeLimitAndFeeFailuresRollBackPayerFunds() public {
+        bridge.configureRateLimits(0, 0, 0, 50e6, 0);
+        vm.prank(payer);
+        vm.expectRevert(Bridge1024.StakeAmountExceeded.selector);
+        bridge.stake(7, 100e6, RECEIVER, owner);
+        _assertNoDeposit(7);
+        bridge.configureRateLimits(0, 0, 0, 0, 0);
+        bridge.configureBridgeFee(100e6);
+        vm.prank(payer);
+        vm.expectRevert(Bridge1024.FeeExceedsAmount.selector);
+        bridge.stake(7, 100e6, RECEIVER, owner);
+        _assertNoDeposit(7);
+    }
+
+    function test_TokenCallbackCannotReenterStake() public {
+        StakeCallbackToken callback = new StakeCallbackToken();
+        bridge.configure(address(callback), PEER, 8453, 91024, 500_000);
+        callback.mint(payer, 100e6);
+        vm.prank(payer);
+        callback.approve(address(bridge), 100e6);
+        callback.arm(bridge);
+        vm.prank(payer);
+        bridge.stake(7, 100e6, RECEIVER, owner);
+        assertFalse(callback.callbackSucceeded());
+        assertEq(
+            callback.callbackError(), abi.encodeWithSelector(ReentrancyGuard.ReentrancyGuardReentrantCall.selector)
+        );
+        assertEq(callback.balanceOf(address(bridge)), 100e6);
+        assertEq(callback.balanceOf(payer), 0);
+        (address refundRecipient,,) = bridge.stakes(7);
+        assertEq(refundRecipient, payer);
+        (address unusedOwner,,) = bridge.stakes(2);
+        assertEq(unusedOwner, address(0));
+    }
+
+    function _assertNoDeposit(uint64 nonce) internal view {
+        (address beneficiary, uint64 amount, bool refunded) = bridge.stakes(nonce);
+        assertEq(beneficiary, address(0));
+        assertEq(amount, 0);
+        assertFalse(refunded);
+        assertEq(token.balanceOf(payer), 1_000e6);
+        assertEq(token.balanceOf(owner), 1_000e6);
+        assertEq(token.balanceOf(address(bridge)), 0);
+    }
+
+    function _auth(uint64 nonce) internal view returns (Bridge1024.StakeAuthorization memory auth) {
+        auth.from = payer;
+        auth.validAfter = 0;
+        auth.validBefore = block.timestamp + 1 days;
+        auth.authNonce = keccak256(
+            abi.encode(
+                "Bridge1024.stakeWithAuth.v1", uint64(8453), address(bridge), nonce, uint256(100e6), RECEIVER, payer
+            )
+        );
+        bytes32 structHash = keccak256(
+            abi.encode(
+                token.RECEIVE_WITH_AUTHORIZATION_TYPEHASH(),
+                payer,
+                address(bridge),
+                uint256(100e6),
+                auth.validAfter,
+                auth.validBefore,
+                auth.authNonce
+            )
+        );
+        bytes32 digest = keccak256(abi.encodePacked(hex"1901", token.DOMAIN_SEPARATOR(), structHash));
+        (auth.v, auth.r, auth.s) = vm.sign(payerKey, digest);
     }
 }
