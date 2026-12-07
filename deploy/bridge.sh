@@ -9,6 +9,9 @@ source "$SCRIPT_DIR/common.sh"
 
 # Source all operation modules
 source "$SCRIPT_DIR/evm/deploy.sh"
+source "$SCRIPT_DIR/evm/deploy-factory.sh"
+source "$SCRIPT_DIR/evm/configure-factory.sh"
+source "$SCRIPT_DIR/evm/set-factory-bridge.sh"
 source "$SCRIPT_DIR/evm/configure.sh"
 source "$SCRIPT_DIR/evm/configure-rate-limits.sh"
 source "$SCRIPT_DIR/evm/configure-bridge-fee.sh"
@@ -129,6 +132,15 @@ menu_evm_operation() {
     ops_labels+=("Manage roles  →")                 ; ops_handlers+=("menu_evm_roles")
     if [[ -n "$bridge_addr" ]]; then
       ops_labels+=("Bridge transfer (stake)")       ; ops_handlers+=("op_evm_stake")
+    fi
+    local factory_addr
+    factory_addr=$(read_address ".evm.${chain}.factory")
+    if [[ -n "$factory_addr" ]]; then
+      ops_labels+=("Deploy Pocket1024Factory (redeploy)"); ops_handlers+=("op_evm_deploy_factory")
+      ops_labels+=("Configure Factory receiver / minSweepAmount"); ops_handlers+=("op_evm_configure_factory")
+      ops_labels+=("Set Factory bridge")            ; ops_handlers+=("op_evm_set_factory_bridge")
+    else
+      ops_labels+=("Deploy Pocket1024Factory")      ; ops_handlers+=("op_evm_deploy_factory")
     fi
     ops_labels+=("← Back")                          ; ops_handlers+=("__back__")
 

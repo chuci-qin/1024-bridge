@@ -184,22 +184,27 @@ cd relayer && cargo build
 使用 `deploy/` 目录下的脚本，需先配置 `.env` 文件（参考 `deploy/config/<env>/.env.example`）。
 
 ```bash
-# 一键部署（EVM + SVM + 初始化 + 注册 Relayer）
-./deploy/bridge.sh <env>
-
-# 或分步执行
-./deploy/evm/deploy.sh         # 部署 EVM 合约
-./deploy/evm/configure.sh      # 配置 USDC、对端、角色
-./deploy/evm/add-relayer.sh    # 注册 Relayer
-./deploy/evm/fund-vault.sh     # 注入流动性
-
-./deploy/svm/deploy.sh         # 部署 SVM 程序
-./deploy/svm/initialize.sh     # 初始化
-./deploy/svm/configure.sh      # 配置 USDC
-./deploy/svm/register-peer.sh  # 注册对端链
-./deploy/svm/add-relayer.sh    # 注册 Relayer
-./deploy/svm/fund-vault.sh     # 注入流动性
+# 交互式选择环境、链和部署 / 配置 / 运维操作
+./deploy/bridge.sh
 ```
+
+`deploy/evm/` 和 `deploy/svm/` 下的 Bash 文件由入口加载，不直接执行。
+
+Base 上部署 Pocket1024Factory：选择 `mainnet → EVM → Base → Deploy Pocket1024Factory`。
+桥地址默认读取 `deploy/config/mainnet/addresses.json` 的 `.evm.base.bridge`。
+`receiver` 默认读取当前环境地址文件的 `."1024".deposit_receiver`。主网已填入 `Ey5dD4Qzb5E8PM1aEh33CHgbVnvh8PuMVT9vaZwcCk5D` 对应的 bytes32，回车即可使用；该地址于 2026-12-07 经[主网桥健康接口](https://gateway-mainnet.1024ex.com/gateway/v2/bridge/health)的 `relayerAddress` 核实。未配置此字段的环境仍需手动填写。
+部署时输入非零 `receiver`（`0x` 加 64 位十六进制的 bytes32）及 `minSweepAmount`（USDC 原始单位，`1000000 = 1 USDC`，范围 `1..18446744073709551615`）。
+`receiver` 是目标链业务接收地址，不是桥程序地址或用户 owner；SVM 地址须先将 base58 公钥解码成原始 32 字节再填入。
+工厂会自动部署 Pocket 实现，成功后工厂地址写入 `.evm.base.factory`，其它 EVM 链对应 `.evm.<chain>.factory`。
+
+| 菜单操作 | 脚本 | 用途 |
+| --- | --- | --- |
+| Deploy Pocket1024Factory | `deploy/evm/deploy-factory.sh` | 部署工厂及其 Pocket 实现 |
+| Configure Factory receiver / minSweepAmount | `deploy/evm/configure-factory.sh` | 一起更新接收地址和最低金额，默认值从链上读取 |
+| Set Factory bridge | `deploy/evm/set-factory-bridge.sh` | 单独切换桥，展示新旧桥及权限来源 |
+
+两个配置操作由工厂**当前桥的 admin**授权，复用现有签名方式和 Safe 交易 JSON 导出流程；导出 JSON 不代表配置已经生效。
+切换桥后，admin/operator 立即跟随新桥。工厂配置不受桥的暂停或时间锁限制，切换桥也不会覆盖地址文件中的 `.evm.<chain>.bridge`。
 
 ### 运行 Relayer
 

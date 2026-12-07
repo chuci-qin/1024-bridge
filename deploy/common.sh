@@ -302,7 +302,7 @@ append_log() {
 prompt_input() {
   local label="$1"
   local default="${2:-}"
-  local validate="${3:-}"   # optional: evm_address | svm_pubkey | uint | hex64 | bytes32
+  local validate="${3:-}"   # optional: evm_address | svm_pubkey | uint | positive_uint64 | hex64 | bytes32 | nonzero_bytes32
   local result
 
   while true; do
@@ -338,14 +338,26 @@ prompt_input() {
             error "Invalid number: $result"
             continue
           fi ;;
+        positive_uint64)
+          # Compare decimal strings: Bash arithmetic overflows above 2^63-1.
+          if [[ ! "$result" =~ ^[1-9][0-9]*$ ]] ||
+             [[ ${#result} -gt 20 ]] ||
+             { [[ ${#result} -eq 20 ]] && [[ "$result" > 18446744073709551615 ]]; }; then
+            error "Enter an integer from 1 to 18446744073709551615 (no leading zeros)."
+            continue
+          fi ;;
         hex64)
           if [[ ! "$result" =~ ^[0-9a-fA-F]{64}$ ]]; then
             error "Invalid hex (need 64 chars, no 0x prefix): $result"
             continue
           fi ;;
-        bytes32)
+        bytes32|nonzero_bytes32)
           if [[ ! "$result" =~ ^0x[0-9a-fA-F]{64}$ ]]; then
             error "Invalid bytes32: $result"
+            continue
+          fi
+          if [[ "$validate" == nonzero_bytes32 && "$result" =~ ^0x0{64}$ ]]; then
+            error "Receiver must not be zero."
             continue
           fi ;;
       esac
@@ -562,7 +574,7 @@ evm_simulate_from() {
     success "Simulation passed"
     return 0
   else
-    error "Simulation failed: $result"
+    error "Simulation failed: ${result//"$rpc"/<RPC>}"
     return 1
   fi
 }
@@ -635,13 +647,20 @@ evm_send_as() {
 
   if [[ -n "$signer" && "${signer,,}" == "${expected,,}" ]]; then
     local output tx_hash
-    output=$(evm_send "$rpc" "$contract" "$sig" "${args[@]}" 2>&1)
+    if ! output=$(evm_send "$rpc" "$contract" "$sig" "${args[@]}" 2>&1); then
+      error "Transaction submission failed. Check on-chain receipts before retrying."
+      return 1
+    fi
     tx_hash=$(evm_extract_tx_hash "$output")
+    if [[ ! "$tx_hash" =~ ^0x[0-9a-fA-F]{64}$ ]]; then
+      error "Cannot read transaction hash. Check on-chain receipts before retrying."
+      return 1
+    fi
     echo "$tx_hash"
     return 0
   fi
 
-  evm_print_safe_payload "$expected" "$signer" "$rpc" "$contract" "$sig" "${args[@]}"
+  evm_print_safe_payload "$expected" "$signer" "$rpc" "$contract" "$sig" "${args[@]}" || return 1
   return 0
 }
 
@@ -769,7 +788,7 @@ evm_check_chain_id() {
   local actual
   actual=$(cast chain-id --rpc-url "$rpc" 2>/dev/null || echo "")
   if [[ -z "$actual" ]]; then
-    error "Cannot connect to RPC: $rpc"
+    error "Cannot connect to RPC (expected chain ID: $expected_id)"
     return 1
   fi
   if [[ "$actual" != "$expected_id" ]]; then

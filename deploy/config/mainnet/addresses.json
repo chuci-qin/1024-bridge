@@ -11,7 +11,8 @@
   },
   "1024": {
     "program_id": "AeuwyMm5WDdi8gBVYSCA5npfuLM8enXKnb6ERroXjdy3",
-    "usdc_mint": "AKmZqjs7D23nbpETowGgjcx4tcpBgr3Z2QqnJfj1yYAg"
+    "usdc_mint": "AKmZqjs7D23nbpETowGgjcx4tcpBgr3Z2QqnJfj1yYAg",
+    "deposit_receiver": "0xcf85af1ce190ea50fc624efac081b1d0013c36641b5f3f593dd3bd3fb91f9e28"
   },
   "solana": {
     "program_id": "7p4bQHEzwJiuUVvqxGJ62yzU8XrAJwNpDMdySebiZVLX",
@@ -27,8 +28,9 @@
       "usdc": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
     },
     "base": {
-      "bridge": "0xEb183287e870B4dCDE9Da93005b320B5088702c1",
-      "usdc": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+      "bridge": "0x5e02678B9e9654B4914c437bff462aF57212c2ec",
+      "usdc": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "factory": "0x080B66D4c020C5233eAA5fE6E20bEBA72992BB93"
     }
   }
 }
