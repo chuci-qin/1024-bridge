@@ -615,6 +615,7 @@ async fn run_svm_event_extractor(
     mut shutdown: Shutdown,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 ) {
+    let program_id = Pubkey::new_from_array(ep.contract);
     let rpc = RpcClient::new_with_commitment(
         ep.rpc_url.clone(),
         solana_sdk::commitment_config::CommitmentConfig::finalized(),
@@ -679,7 +680,7 @@ async fn run_svm_event_extractor(
                 continue;
             }
 
-            match svm::poller::fetch_and_extract_events(&rpc, &sig).await {
+            match svm::poller::fetch_and_extract_events(&rpc, &sig, &program_id, ep.chain_id).await {
                 Ok(events) => {
                     let mut all_saved = true;
                     for ev in &events {

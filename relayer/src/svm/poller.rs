@@ -19,8 +19,8 @@ use solana_client::rpc_config::RpcTransactionConfig;
 use solana_sdk::commitment_config::CommitmentConfig;
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::Signature;
-use solana_transaction_status::UiTransactionEncoding;
-use tracing::debug;
+use solana_transaction_status::{UiTransactionEncoding, UiTransactionStatusMeta};
+use tracing::{debug, warn};
 
 use crate::types::BridgeEventData;
 
@@ -111,28 +111,88 @@ fn parse_staked_from_data(data: &[u8]) -> Result<BridgeEventData> {
     })
 }
 
-/// 从一笔交易的日志消息中提取所有 Staked。
-///
-/// Anchor 程序通过 `msg!` 输出日志，事件数据以 "Program data: {base64}" 的格式记录。
-/// 一笔交易可能包含多个事件（如批量操作），所以返回 Vec。
-fn extract_events_from_logs(logs: &[String]) -> Vec<BridgeEventData> {
+/// 只接受桥程序通过 `emit!` 发出的 Staked。`Program data:` 本身不包含来源，
+/// 必须按运行时的 invoke / success / failed 日志还原调用栈。
+fn extract_events_from_logs(
+    logs: &[String],
+    program_id: &Pubkey,
+    chain_id: u64,
+) -> std::result::Result<Vec<BridgeEventData>, &'static str> {
     let b64_engine = base64::engine::general_purpose::STANDARD;
     let mut events = Vec::new();
+    // 记录入栈时的事件数，失败时连同成功的子调用事件一起丢弃。
+    let mut stack: Vec<(Pubkey, usize)> = Vec::new();
 
-    for log_line in logs {
-        // Anchor 事件日志的固定前缀
+    for (log_index, log_line) in logs.iter().enumerate() {
+        if log_line == "Log truncated" {
+            return Err("log-truncated");
+        }
         if let Some(data_str) = log_line.strip_prefix("Program data: ") {
-            // 尝试 base64 解码
-            if let Ok(data) = b64_engine.decode(data_str.trim()) {
-                // 尝试解析为 Staked（鉴别器不匹配会自动跳过）
-                if let Ok(event) = parse_staked_from_data(&data) {
-                    events.push(event);
+            let (emitter, _) = stack.last().ok_or("log-stack-malformed")?;
+            if emitter != program_id {
+                if let Ok(data) = b64_engine.decode(data_str.trim()) {
+                    if data.starts_with(&staked_discriminator()) {
+                        warn!(
+                            alert = "BRIDGE_FOREIGN_STAKED_LOG",
+                            chain_id,
+                            bridge_program = %program_id,
+                            emitter = %emitter,
+                            log_index,
+                            "非桥程序发出 Staked 格式日志，疑似伪造，已过滤"
+                        );
+                    }
                 }
+                continue;
+            }
+            let data = b64_engine
+                .decode(data_str.trim())
+                .map_err(|_| "event-data-invalid")?;
+            if !data.starts_with(&staked_discriminator()) {
+                continue;
+            }
+            let event = parse_staked_from_data(&data).map_err(|_| "staked-data-invalid")?;
+            if event.source_contract != program_id.to_bytes() || event.source_chain_id != chain_id {
+                return Err("event-source-mismatch");
+            }
+            events.push(event);
+            continue;
+        }
+
+        let Some((id, tail)) = log_line
+            .strip_prefix("Program ")
+            .and_then(|s| s.split_once(' '))
+        else {
+            continue;
+        };
+        // 程序自己的 msg! 行带有 `Program log:` 前缀，不能伪装运行时调用栈。
+        let Ok(program) = id.parse::<Pubkey>() else {
+            continue;
+        };
+        if let Some(depth) = tail.strip_prefix("invoke ") {
+            let depth = depth
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or("log-stack-malformed")?;
+            if depth != stack.len() + 1 {
+                return Err("log-stack-malformed");
+            }
+            stack.push((program, events.len()));
+        } else if tail == "success" || tail.starts_with("failed: ") {
+            let (active, event_start) = stack.pop().ok_or("log-stack-malformed")?;
+            if active != program {
+                return Err("log-stack-malformed");
+            }
+            if tail != "success" {
+                events.truncate(event_start);
             }
         }
     }
 
-    events
+    if !stack.is_empty() {
+        return Err("log-stack-incomplete");
+    }
+    Ok(events)
 }
 
 /// 获取程序当前最新一条已 finalized 的交易签名。
@@ -255,6 +315,8 @@ pub async fn enumerate_new_signatures(
 pub async fn fetch_and_extract_events(
     rpc: &RpcClient,
     sig: &Signature,
+    program_id: &Pubkey,
+    chain_id: u64,
 ) -> Result<Vec<BridgeEventData>> {
     let tx_config = RpcTransactionConfig {
         encoding: Some(UiTransactionEncoding::Json),
@@ -267,13 +329,9 @@ pub async fn fetch_and_extract_events(
         .await
         .with_context(|| format!("getTransaction({sig}) 调用失败"))?;
 
-    let logs_tri = tx_response
-        .transaction
-        .meta
-        .as_ref()
-        .map(|meta| Option::<&Vec<String>>::from(meta.log_messages.as_ref()));
-
-    match classify_tx_logs(logs_tri) {
+    let outcome = tracing::warn_span!("svm_event_extraction", tx = %sig)
+        .in_scope(|| classify_tx_logs(tx_response.transaction.meta.as_ref(), program_id, chain_id));
+    match outcome {
         SigLogsOutcome::Events(events) => {
             for event in &events {
                 debug!(
@@ -286,7 +344,7 @@ pub async fn fetch_and_extract_events(
             Ok(events)
         }
         SigLogsOutcome::Unfetchable(reason) => {
-            anyhow::bail!("getTransaction({sig}) 返回缺失关键字段: {reason}");
+            anyhow::bail!("getTransaction({sig}) 日志无法可信解析: {reason}");
         }
     }
 }
@@ -301,26 +359,81 @@ pub async fn fetch_and_extract_events(
 pub(crate) enum SigLogsOutcome {
     /// 拿到 logs 并已解析（可能 0 个事件，也属正常路径）
     Events(Vec<BridgeEventData>),
-    /// 关键字段缺失，应该按 fetch failure 处理：本轮不推进 checkpoint。
+    /// 关键字段缺失或日志无法可信解析，交给调用方重试 / 转死信队列。
     /// 内部的 `&'static str` 用于日志，不参与逻辑判断。
     Unfetchable(&'static str),
 }
 
-/// 把 meta + log_messages 的三态折叠成 `SigLogsOutcome`。
+/// 过滤失败交易，再把 meta / log_messages 缺失或日志解析结果映射为 `SigLogsOutcome`。
 ///
 /// 提取成纯函数主要为了**单测可达**：直接测 `fetch_and_extract_events` 需要
 /// mock 整个 `RpcClient`，而这部分判定逻辑才是新加防御代码的核心。
-pub(crate) fn classify_tx_logs(logs_tri: Option<Option<&Vec<String>>>) -> SigLogsOutcome {
-    match logs_tri {
-        None => SigLogsOutcome::Unfetchable("meta-none"),
-        Some(None) => SigLogsOutcome::Unfetchable("log_messages-none"),
-        Some(Some(logs)) => SigLogsOutcome::Events(extract_events_from_logs(logs)),
+pub(crate) fn classify_tx_logs(
+    meta: Option<&UiTransactionStatusMeta>,
+    program_id: &Pubkey,
+    chain_id: u64,
+) -> SigLogsOutcome {
+    let Some(meta) = meta else {
+        return SigLogsOutcome::Unfetchable("meta-none");
+    };
+    if meta.err.is_some() {
+        return SigLogsOutcome::Events(Vec::new());
+    }
+    let Some(logs) = Option::<&Vec<String>>::from(meta.log_messages.as_ref()) else {
+        return SigLogsOutcome::Unfetchable("log_messages-none");
+    };
+    match extract_events_from_logs(logs, program_id, chain_id) {
+        Ok(events) => SigLogsOutcome::Events(events),
+        Err(reason) => SigLogsOutcome::Unfetchable(reason),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bridge_program() -> Pubkey {
+        Pubkey::new_from_array([0x01; 32])
+    }
+
+    fn event_log(event: &BridgeEventData) -> String {
+        let mut data = staked_discriminator().to_vec();
+        data.extend(borsh::to_vec(event).unwrap());
+        format!(
+            "Program data: {}",
+            base64::engine::general_purpose::STANDARD.encode(data)
+        )
+    }
+
+    fn framed(logs: Vec<String>) -> Vec<String> {
+        let program = bridge_program();
+        let mut framed = vec![format!("Program {program} invoke [1]")];
+        framed.extend(logs);
+        framed.push(format!("Program {program} success"));
+        framed
+    }
+
+    fn tx_meta(logs: Option<&Vec<String>>, failed: bool) -> UiTransactionStatusMeta {
+        let err = if failed {
+            serde_json::json!("AccountNotFound")
+        } else {
+            serde_json::Value::Null
+        };
+        serde_json::from_value(serde_json::json!({
+            "err": err,
+            "status": if failed { serde_json::json!({"Err": err}) } else { serde_json::json!({"Ok": null}) },
+            "fee": 0, "preBalances": [], "postBalances": [], "logMessages": logs
+        })).unwrap()
+    }
+
+    fn classify_logs(logs: Option<Option<&Vec<String>>>) -> SigLogsOutcome {
+        let meta = logs.map(|logs| tx_meta(logs, false));
+        classify_tx_logs(
+            meta.as_ref(),
+            &bridge_program(),
+            sample_event().source_chain_id,
+        )
+    }
 
     fn sample_event() -> BridgeEventData {
         BridgeEventData {
@@ -383,23 +496,148 @@ mod tests {
     /// extract_events_from_logs 应能从混合日志里挑出 Staked，忽略其它行。
     #[test]
     fn extract_events_from_logs_filters_out_unrelated_lines() {
-        use base64::Engine;
-
         let event = sample_event();
-        let body = borsh::to_vec(&event).unwrap();
-        let mut data = Vec::with_capacity(8 + body.len());
-        data.extend_from_slice(&staked_discriminator());
-        data.extend_from_slice(&body);
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
-
-        let logs = vec![
+        let logs = framed(vec![
             "Program log: hello".to_string(),
-            format!("Program data: {b64}"),
+            "Program data: AQ==".to_string(),
+            event_log(&event),
             "Program log: end".to_string(),
-        ];
-        let parsed = extract_events_from_logs(&logs);
+        ]);
+        let parsed =
+            extract_events_from_logs(&logs, &bridge_program(), event.source_chain_id).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0], event);
+    }
+
+    #[test]
+    fn cpi_keeps_bridge_events_and_ignores_caller_callee_and_sibling_forgeries() {
+        let bridge = bridge_program();
+        let foreign = Pubkey::new_from_array([0xAA; 32]);
+        let first = sample_event();
+        let mut second = first.clone();
+        second.nonce += 1;
+        let mut forged = first.clone();
+        forged.amount += 1000;
+        let logs = vec![
+            format!("Program {foreign} invoke [1]"),
+            event_log(&forged),
+            format!("Program {bridge} invoke [2]"),
+            event_log(&first),
+            format!("Program {foreign} invoke [3]"),
+            event_log(&forged),
+            format!("Program {foreign} success"),
+            event_log(&second),
+            format!("Program {bridge} success"),
+            format!("Program log: Program {bridge} invoke [2]\nProgram {bridge} success"),
+            "Program log: Log truncated".to_string(),
+            event_log(&forged),
+            format!("Program {foreign} success"),
+            format!("Program {foreign} invoke [1]"),
+            event_log(&forged),
+            format!("Program {foreign} success"),
+        ];
+        assert_eq!(
+            classify_logs(Some(Some(&logs))),
+            SigLogsOutcome::Events(vec![first, second])
+        );
+    }
+
+    #[test]
+    fn failed_call_or_ancestor_discards_its_events_without_losing_siblings() {
+        let bridge = bridge_program();
+        let caller = Pubkey::new_from_array([0xAA; 32]);
+        let outer = Pubkey::new_from_array([0xBB; 32]);
+        let kept = sample_event();
+        let mut discarded = kept.clone();
+        discarded.nonce += 1;
+        for parent_fails in [false, true] {
+            let failure = "failed: custom program error: 0x1";
+            let (bridge_exit, caller_exit) = if parent_fails {
+                ("success", failure)
+            } else {
+                (failure, "success")
+            };
+            let mut logs = framed(vec![event_log(&kept)]);
+            logs.extend([
+                format!("Program {outer} invoke [1]"),
+                format!("Program {caller} invoke [2]"),
+                format!("Program {bridge} invoke [3]"),
+                event_log(&discarded),
+                format!("Program {bridge} {bridge_exit}"),
+                format!("Program {caller} {caller_exit}"),
+                format!("Program {outer} success"),
+            ]);
+            logs.extend(framed(vec![event_log(&kept)]));
+            assert_eq!(
+                classify_logs(Some(Some(&logs))),
+                SigLogsOutcome::Events(vec![kept.clone(), kept.clone()])
+            );
+        }
+    }
+
+    #[test]
+    fn failed_transaction_never_produces_events() {
+        let logs = framed(vec![event_log(&sample_event())]);
+        for logs in [Some(&logs), None] {
+            let meta = tx_meta(logs, true);
+            assert_eq!(
+                classify_tx_logs(Some(&meta), &bridge_program(), 91024),
+                SigLogsOutcome::Events(vec![])
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_or_incomplete_logs_remain_retryable() {
+        let bridge = bridge_program();
+        let foreign = Pubkey::new_from_array([0xAA; 32]);
+        let mut truncated_after_event = framed(vec![event_log(&sample_event())]);
+        truncated_after_event.push("Log truncated".to_string());
+        for logs in [
+            vec!["Log truncated".to_string()],
+            truncated_after_event,
+            vec![event_log(&sample_event())],
+            vec![
+                format!("Program {bridge} invoke [1]"),
+                event_log(&sample_event()),
+            ],
+            vec![format!("Program {bridge} invoke [2]")],
+            vec![format!("Program {bridge} invoke [invalid]")],
+            vec![
+                format!("Program {bridge} invoke [1]"),
+                format!("Program {foreign} success"),
+            ],
+            vec![format!("Program {bridge} success")],
+            framed(vec!["Program data: invalid-base64!".to_string()]),
+            framed(vec![format!(
+                "Program data: {}",
+                base64::engine::general_purpose::STANDARD.encode(staked_discriminator())
+            )]),
+        ] {
+            assert!(
+                matches!(
+                    classify_logs(Some(Some(&logs))),
+                    SigLogsOutcome::Unfetchable(_)
+                ),
+                "{logs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bridge_event_must_match_configured_source() {
+        let event = sample_event();
+        let mut wrong_chain = event.clone();
+        wrong_chain.source_chain_id += 1;
+        let mut wrong_program = event.clone();
+        wrong_program.source_contract = [0xAA; 32];
+        for invalid in [wrong_chain, wrong_program] {
+            let logs = framed(vec![event_log(&event), event_log(&invalid)]);
+            assert_eq!(
+                classify_logs(Some(Some(&logs))),
+                SigLogsOutcome::Unfetchable("event-source-mismatch")
+            );
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -412,7 +650,7 @@ mod tests {
     /// 调用方据此**不推进 checkpoint**。
     #[test]
     fn classify_tx_logs_meta_none_is_unfetchable() {
-        match classify_tx_logs(None) {
+        match classify_logs(None) {
             SigLogsOutcome::Unfetchable(reason) => assert_eq!(reason, "meta-none"),
             other => panic!("expected Unfetchable(meta-none), got {other:?}"),
         }
@@ -421,7 +659,7 @@ mod tests {
     /// `meta` 存在但 `log_messages == None`（节点裁掉 logs） → 必须返回 Unfetchable。
     #[test]
     fn classify_tx_logs_log_messages_none_is_unfetchable() {
-        match classify_tx_logs(Some(None)) {
+        match classify_logs(Some(None)) {
             SigLogsOutcome::Unfetchable(reason) => assert_eq!(reason, "log_messages-none"),
             other => panic!("expected Unfetchable(log_messages-none), got {other:?}"),
         }
@@ -432,7 +670,7 @@ mod tests {
     #[test]
     fn classify_tx_logs_empty_logs_is_events_not_unfetchable() {
         let empty: Vec<String> = vec![];
-        match classify_tx_logs(Some(Some(&empty))) {
+        match classify_logs(Some(Some(&empty))) {
             SigLogsOutcome::Events(events) => assert!(events.is_empty()),
             other => panic!("expected Events([]), got {other:?}"),
         }
@@ -442,17 +680,8 @@ mod tests {
     #[test]
     fn classify_tx_logs_with_staked_returns_events() {
         let event = sample_event();
-        let body = borsh::to_vec(&event).unwrap();
-        let mut data = Vec::with_capacity(8 + body.len());
-        data.extend_from_slice(&staked_discriminator());
-        data.extend_from_slice(&body);
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
-
-        let logs = vec![
-            "Program log: hello".to_string(),
-            format!("Program data: {b64}"),
-        ];
-        match classify_tx_logs(Some(Some(&logs))) {
+        let logs = framed(vec![event_log(&event)]);
+        match classify_logs(Some(Some(&logs))) {
             SigLogsOutcome::Events(events) => {
                 assert_eq!(events.len(), 1);
                 assert_eq!(events[0], event);
@@ -465,12 +694,8 @@ mod tests {
     /// 这是常见 case：调桥合约的 init / configure / pause 等指令不发 Staked。
     #[test]
     fn classify_tx_logs_unrelated_logs_returns_empty_events() {
-        let logs = vec![
-            "Program FooBarBaz invoke [1]".to_string(),
-            "Program log: configure complete".to_string(),
-            "Program FooBarBaz success".to_string(),
-        ];
-        match classify_tx_logs(Some(Some(&logs))) {
+        let logs = framed(vec!["Program log: configure complete".to_string()]);
+        match classify_logs(Some(Some(&logs))) {
             SigLogsOutcome::Events(events) => assert!(events.is_empty()),
             other => panic!("expected Events([]), got {other:?}"),
         }
